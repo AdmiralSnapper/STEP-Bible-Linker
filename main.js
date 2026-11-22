@@ -19,6 +19,10 @@ const DEFAULT_SETTINGS = {
     localVersions: ["ESV", "THOT", "SBLG"],
     noteLinesColour: "#17758f",
     typedColours: {},
+    // A list file's default source: new sections filed into that list start
+    // with this source in their heading, unless the editor changes it.
+    // Keyed by the list file's basename, like typedColours.
+    listDefaultSources: {},
     noteTypesFolder: "",
     // Per-folder settings for ordinary notes, keyed by vault folder path.
     // A note takes the settings of its closest configured ancestor folder.
@@ -1055,11 +1059,63 @@ class StepBibleLinkerSettingTab extends PluginSettingTab {
                     });
             });
 
-        // Per-type bar colours, updating live as types are added/removed.
-        const colourRow = (name) => {
-            const s = new Setting(containerEl)
+        // LISTS SECTION: one row per markdown file in the Bible notes folder.
+        // Colour, default source, edit and delete all live here, together with
+        // the rest of the note-bar settings. The files are read from the vault
+        // on every render, so a file created, renamed or deleted elsewhere is
+        // reflected here without a reload — and only markdown files that are
+        // actually in the folder are listed, never stale colour entries.
+        containerEl.createEl("h3", { text: "Lists" });
+        containerEl.createEl("p", {
+            text: "One row per markdown file in the Bible notes folder. The colour is the bar colour for that list's notes. The default source is written into the heading of every new section filed into the list; change it in the editor and the edit wins. Edit opens the file; delete removes it.",
+            cls: "setting-item-description",
+        });
+
+        const listFolderPath = (this.plugin.settings.noteTypesFolder || "").trim().replace(/\/+$/, "");
+        const listFiles = listFolderPath
+            ? this.app.vault.getMarkdownFiles()
+                .filter(f => f.parent && f.parent.path === listFolderPath)
+                .sort((a, b) => a.basename.localeCompare(b.basename))
+            : [];
+        const listPalette = ["#c05761", "#5b8c5a", "#b8860b", "#7f5fbf", "#2e86ab", "#c97b2d"];
+
+        // Drop colour/source entries for files that are no longer there, so a
+        // renamed or deleted list does not leave a phantom row behind for the
+        // next list that happens to take the name.
+        // Only prune once a folder is chosen: with no folder every list would
+        // look deleted, and clearing the colours would lose them for good.
+        const liveNames = new Set(listFiles.map(f => f.basename));
+        let pruned = false;
+        if (listFolderPath) {
+            for (const name of Object.keys(this.plugin.settings.typedColours || {})) {
+                if (!liveNames.has(name)) { delete this.plugin.settings.typedColours[name]; pruned = true; }
+            }
+            for (const name of Object.keys(this.plugin.settings.listDefaultSources || {})) {
+                if (!liveNames.has(name)) { delete this.plugin.settings.listDefaultSources[name]; pruned = true; }
+            }
+        }
+        if (pruned) this.plugin.saveSettings();
+
+        if (!listFolderPath) {
+            containerEl.createEl("p", {
+                text: "Pick a Bible notes folder above first.",
+                cls: "setting-item-description",
+            });
+        } else if (!listFiles.length) {
+            containerEl.createEl("p", {
+                text: "No markdown files in that folder yet — add one below.",
+                cls: "setting-item-description",
+            });
+        }
+
+        for (const file of listFiles) {
+            const name = file.basename;
+            if (!this.plugin.settings.typedColours[name]) {
+                this.plugin.settings.typedColours[name] = listPalette[Object.keys(this.plugin.settings.typedColours).length % listPalette.length];
+                this.plugin.saveSettings();
+            }
+            new Setting(containerEl)
                 .setName(name)
-                .setDesc("Bar colour for this note type.")
                 .addColorPicker(color => color
                     .setValue(this.plugin.settings.typedColours[name])
                     .onChange(async (value) => {
@@ -1067,26 +1123,80 @@ class StepBibleLinkerSettingTab extends PluginSettingTab {
                         await this.plugin.saveSettings();
                         this.plugin.refreshNoteDots();
                     }))
-                .addText(text => text
-                    .setValue(this.plugin.settings.typedColours[name])
-                    .onChange(async (value) => {
-                        const v = value.trim();
-                        if (/^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(v)) {
-                            this.plugin.settings.typedColours[name] = v;
+                .addText(text => {
+                    text
+                        .setPlaceholder("Default source")
+                        .setValue((this.plugin.settings.listDefaultSources || {})[name] || "")
+                        .onChange(async (value) => {
+                            this.plugin.settings.listDefaultSources[name] = value.trim();
                             await this.plugin.saveSettings();
-                            this.plugin.refreshNoteDots();
-                        }
+                        });
+                    text.inputEl.style.width = "160px";
+                    new FileSuggest(this.app, text.inputEl, async (path) => {
+                        // A source is written into the heading, so store it as
+                        // the wikilink the heading expects rather than a bare
+                        // path. The field is editable, so a typed source wins.
+                        let label = path.replace(/\.md$/i, "");
+                        try {
+                            const f = this.app.vault.getAbstractFileByPath(path);
+                            if (f) label = this.app.metadataCache.fileToLinktext(f, "", true) || label;
+                        } catch (e) { /* keep the path */ }
+                        const value = `[[${label}]]`;
+                        text.setValue(value);
+                        this.plugin.settings.listDefaultSources[name] = value;
+                        await this.plugin.saveSettings();
+                    });
+                })
+                .addExtraButton(btn => btn
+                    .setIcon("edit")
+                    .setTooltip("Open this list for editing")
+                    .onClick(async () => {
+                        const f = this.app.vault.getAbstractFileByPath(file.path);
+                        if (!f) { new Notice(`"${name}.md" no longer exists.`); return; }
+                        await this.app.workspace.getLeaf("tab").openFile(f);
+                    }))
+                .addExtraButton(btn => btn
+                    .setIcon("trash")
+                    .setTooltip("Delete this list: removes the file, its colour and its default source")
+                    .onClick(async () => {
+                        const f = this.app.vault.getAbstractFileByPath(file.path);
+                        if (f) await this.app.vault.delete(f);
+                        delete this.plugin.settings.typedColours[name];
+                        delete this.plugin.settings.listDefaultSources[name];
+                        await this.plugin.saveSettings();
+                        this.plugin.refreshNoteDots();
+                        this.display();
                     }));
-            return s;
-        };
-        const typeColourNames = Object.keys(this.plugin.settings.typedColours).sort();
-        if (!typeColourNames.length) {
-            containerEl.createEl("p", {
-                text: "No note types yet — add one below and its colour appears here.",
-                cls: "setting-item-description"
-            });
         }
-        for (const n of typeColourNames) colourRow(n);
+
+        // A new list is just a markdown file in the folder, with a colour so
+        // its row shows up straight away.
+        new Setting(containerEl)
+            .setName("Add list")
+            .setDesc("Creates a new markdown file in the Bible notes folder.")
+            .addText(text => {
+                text.inputEl.classList.add("step-new-list-input");
+                text.setPlaceholder("New list name");
+            })
+            .addExtraButton(btn => btn
+                .setIcon("plus")
+                .setTooltip("Create list")
+                .onClick(async () => {
+                    if (!listFolderPath) { new Notice("Pick a Bible notes folder first."); return; }
+                    const input = containerEl.querySelector(".step-new-list-input");
+                    const name = input ? input.value.trim() : "";
+                    if (!name || /[\\/:]/.test(name)) { new Notice("Enter a name without slashes."); return; }
+                    const path = `${listFolderPath}/${name}.md`;
+                    if (this.app.vault.getAbstractFileByPath(path)) {
+                        new Notice(`A file "${name}.md" already exists there.`);
+                        return;
+                    }
+                    await this.app.vault.create(path, "");
+                    this.plugin.settings.typedColours[name] = listPalette[Object.keys(this.plugin.settings.typedColours).length % listPalette.length];
+                    await this.plugin.saveSettings();
+                    this.plugin.refreshNoteDots();
+                    this.display();
+                }));
 
         // FOLDERS SECTION: notes in these folders are scanned for references and
         // drawn with the folder's settings. The closest parent folder wins; the
@@ -1207,82 +1317,6 @@ class StepBibleLinkerSettingTab extends PluginSettingTab {
                     this.plugin.settings.alwaysOpenNewStepTab = value;
                     await this.plugin.saveSettings();
                 }));
-
-        containerEl.createEl("h3", { text: "Note types" });
-        const folderPath = (this.plugin.settings.noteTypesFolder || "").trim().replace(/\/+$/, "");
-        const folderObj = folderPath ? this.app.vault.getAbstractFileByPath(folderPath) : null;
-        const folderExists = !!(folderObj && folderObj.children);
-
-        // ADD: create a new type file in the folder; its colour row appears immediately.
-        new Setting(containerEl)
-            .setName("Add note type")
-            .setDesc(folderExists
-                ? "Creates a new markdown file in the note types folder."
-                : "Pick a note types folder first (above).")
-            .addText(text => {
-                text.inputEl.classList.add("step-new-type-input");
-                text.setPlaceholder("New type name");
-            })
-            .addExtraButton(btn => btn
-                .setIcon("plus")
-                .setTooltip("Create type")
-                .onClick(async () => {
-                    if (!folderExists) return;
-                    const input = containerEl.querySelector(".step-new-type-input");
-                    const name = input ? input.value.trim() : "";
-                    if (!name || /[\\/:]/.test(name)) return;
-                    const path = `${folderPath}/${name}.md`;
-                    if (this.app.vault.getAbstractFileByPath(path)) {
-                        new Notice(`A file "${name}.md" already exists there.`);
-                        return;
-                    }
-                    await this.app.vault.create(path, "");
-                    // assign a colour now so the row shows immediately
-                    const palette = ["#c05761", "#5b8c5a", "#b8860b", "#7f5fbf", "#2e86ab", "#c97b2d"];
-                    this.plugin.settings.typedColours[name] = palette[Object.keys(this.plugin.settings.typedColours).length % palette.length];
-                    await this.plugin.saveSettings();
-                    this.plugin.refreshNoteDots();
-                    this.display();
-                }));
-
-        // Existing types: open-for-edit and delete buttons; live via refreshNoteDots.
-        const listTypeNames = () => {
-            if (!folderExists) return [];
-            const f = this.app.vault.getFolderByPath(folderPath);
-            return f.children.filter(c => c.path && c.path.endsWith(".md")).map(c => c.basename).sort();
-        };
-        const typeNames = listTypeNames();
-        if (!typeNames.length) {
-            containerEl.createEl("p", {
-                text: "No note types yet. Pick a folder above and add a type; it will appear here.",
-                cls: "setting-item-description"
-            });
-        }
-        for (const typeName of typeNames) {
-            new Setting(containerEl)
-                .setName(typeName)
-                .addButton(btn => btn
-                    .setIcon("edit")
-                    .setTooltip("Open this type's file for editing")
-                    .onClick(async () => {
-                        const file = this.app.vault.getAbstractFileByPath(`${folderPath}/${typeName}.md`);
-                        if (!file) { new Notice(`No file "${typeName}.md" found.`); return; }
-                        await this.app.workspace.getLeaf("tab").openFile(file);
-                    }))
-                .addButton(btn => btn
-                    .setIcon("trash")
-                    .setTooltip("Delete this type: removes the file from the folder and its colour from settings")
-                    .onClick(async () => {
-                        if (folderExists) {
-                            const file = this.app.vault.getAbstractFileByPath(`${folderPath}/${typeName}.md`);
-                            if (file) await this.app.vault.delete(file);
-                        }
-                        delete this.plugin.settings.typedColours[typeName];
-                        await this.plugin.saveSettings();
-                        this.plugin.refreshNoteDots();
-                        this.display();
-                    }));
-        }
 
         const globalList = this.plugin.settings.globalVersions || [];
 
@@ -2865,7 +2899,15 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
         const track = opts.track || null;
         const list = (refs || []).filter(Boolean);
         const title = String(opts.title == null ? "" : opts.title).trim();
-        const sourceText = String(opts.source == null ? "" : opts.source).trim();
+        let sourceText = String(opts.source == null ? "" : opts.source).trim();
+        // A section filed into a list starts with that list's default source,
+        // unless the caller supplied one. The editor still shows it, so the
+        // writer can change it before saving.
+        if (!sourceText && dest && dest.kind === "list" && dest.file) {
+            const base = String(dest.file).split("/").pop().replace(/\.md$/i, "");
+            const preset = (this.settings.listDefaultSources || {})[base];
+            if (preset) sourceText = String(preset).trim();
+        }
         // A section with no verse is legal: it needs a title to be a heading.
         if (!list.length && !title && !sourceText) {
             new Notice("No reference selected.");
@@ -4512,6 +4554,9 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
         // or hand-edited data.json says.
         if (!this.settings.folderSettings || typeof this.settings.folderSettings !== "object") {
             this.settings.folderSettings = {};
+        }
+        if (!this.settings.listDefaultSources || typeof this.settings.listDefaultSources !== "object") {
+            this.settings.listDefaultSources = {};
         }
         // Old settings files may still carry useLocalStepServer; it is ignored.
         delete this.settings.useLocalStepServer;

@@ -8009,9 +8009,41 @@ class StepInterfaceDOM {
             Array.isArray(window.__stepSelfLit) ? window.__stepSelfLit : []
         ).map(norm).filter(e => e && e.id);
         if (!list.length) return;
+        // One note, one passage. A note with several anchored references is a
+        // single thing, so hovering or pinning any of its bars underlines
+        // every reference it anchors — not just the bar under the pointer.
+        // The sibling entries take the hovered entry's page, so a bar in the
+        // other column is left alone. Crosslinks are not expanded: one points
+        // at what it points at, and nothing else.
+        const listWithSiblings = (() => {
+            const contentOf = (window.__stepTypedData || {}).contentOf || {};
+            const out = [];
+            const seen = new Set();
+            // Siblings are bare {id, page}; an original entry is pushed as it
+            // stands, because a crosslink carries a `range` the paint reads.
+            const push = (id, page, whole) => {
+                const key = id + "|" + page;
+                if (seen.has(key)) return;
+                seen.add(key);
+                out.push(whole || { id: id, page: page });
+            };
+            list.forEach(e => {
+                push(e.id, e.page || "", e);
+                if (String(e.id).indexOf("X:") === 0) return;
+                const g = contentOf[e.id] && contentOf[e.id].group;
+                if (!g) return;
+                Object.keys(contentOf).forEach(id => {
+                    const rec = contentOf[id];
+                    if (!rec || rec.group !== g) return;
+                    if (String(id).indexOf("X:") === 0) return;
+                    push(id, e.page || "");
+                });
+            });
+            return out;
+        })();
         const verses = window.__stepVerses || [];
         const allEls = [];
-        list.forEach(entry => {
+        listWithSiblings.forEach(entry => {
             if (!entry || !entry.id) return;
             const id = entry.id;
             const page = entry.page || "";

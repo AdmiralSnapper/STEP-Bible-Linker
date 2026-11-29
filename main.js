@@ -8594,6 +8594,10 @@ class StepInterfaceObsidian {
         this._pinnedPop = null;
         this._hoverPop = null;
         this._barPinned = false;
+        // Kills the note pinned from a Wider References row, for the list that
+        // is currently open. Set by openOverflowPopover; the row note lives in
+        // that list's closure, not in this one.
+        this._adjKillPinned = null;
 
         // Popover styling (header + body), theme-aware via Obsidian variables.
         {
@@ -8791,6 +8795,38 @@ class StepInterfaceObsidian {
         this._closeBarPopover = closePopover;
         this._closeHoverPopover = closeHover;
         this._closePinnedPopover = closePinned;
+        // Only ONE popover may be pinned at a time: a note (anchored or a
+        // crosslink's), the Wider References list, or a note opened from one
+        // of its rows (which brings its list with it).
+        //
+        // Pinning lives in three separate slots — `_pinnedPop`, `_adjPinned`
+        // and `_ovfList` — and each pinning path only knew about its own, so a
+        // bar note and a row note could both be pinned. The newer box paints
+        // above the older one, and a row note's stretched title bar spans the
+        // older box's top edge, X and all: the first one could not be closed
+        // at all.
+        //
+        // `keep` names the slot being pinned; every other pinned box is
+        // retired. "adj" keeps the list too, because the row note is its child
+        // and its title bar is the stretched row.
+        this._retirePins = (keep) => {
+            if (keep !== "note" && this._pinnedPop) {
+                try { dispose(this._pinnedPop); } catch (e) {}
+            }
+            if (keep !== "adj") {
+                if (this._adjPinned && this._adjKillPinned) {
+                    try { this._adjKillPinned(); } catch (e) {}
+                }
+                // A row note also sits in `_pinnedPop`; dispose() clears the
+                // list's own slot, but only the list can tear down its
+                // stretched bar, so ask it as well.
+                if (this._adjPinned) this._adjPinned = null;
+            }
+            if (keep !== "list" && keep !== "adj"
+                && this._ovfList && this._ovfList.pinned) {
+                try { this._ovfList.closeAll(); } catch (e) {}
+            }
+        };
         this._barOpenTimer = null;
 
         // Moving between a bar and its popover crosses a gap, and the popover
@@ -9095,13 +9131,12 @@ class StepInterfaceObsidian {
                 closeHover();
                 return;
             }
-            // Anything that pins replaces whatever was pinned before — and a
-            // pinned Wider References list counts. (Clicks on one of the
-            // list's own rows never come through here, so opening a note from
-            // the list does not close the list underneath it.)
-            if (this._ovfList && this._ovfList.pinned) {
-                try { this._ovfList.closeAll(); } catch (e) {}
-            }
+            // Pin replaces pin: whatever was pinned — a note, a note opened
+            // from a Wider References row, or the list itself — gives way. (A
+            // click on one of the list's own rows never comes through here, so
+            // opening a note from the list still does not close the list
+            // underneath it.)
+            this._retirePins("none");
             this.openBarPopover(webviewEl, hit, true);
         };
 
@@ -9123,7 +9158,12 @@ class StepInterfaceObsidian {
             }
             if (pinned && this._ovfList) { try { this._ovfList.closeAll(); } catch (e) {} }
             closeHover();
-            if (pinned) closePinned();
+            if (pinned) {
+                // One pin at a time: a pinned note, or a note pinned from a
+                // previous list's row, gives way to this list.
+                this._retirePins("list");
+                closePinned();
+            }
             if (!ids.length) { this._syncBarHold(); return; }
 
             const anchorEl = document.createElement("div");
@@ -9219,6 +9259,7 @@ class StepInterfaceObsidian {
                 killAdj("pinned");
                 killAdj("hover");
                 if (this._ovfList === listEntry) this._ovfList = null;
+                if (listEntry._killPinned && this._adjKillPinned === listEntry._killPinned) this._adjKillPinned = null;
                 // `entry` holds the slot (`_pinnedPop` / `_hoverPop`), so it
                 // has to be disposed too or the dead popover stays registered.
                 try { dispose(entry); } catch (e) {}
@@ -9367,6 +9408,12 @@ class StepInterfaceObsidian {
                 clearTimeout(ent.timer);
                 dispose(ent.note);
             };
+            // Handed to the interface so a pin from anywhere else can retire
+            // the note pinned out of one of these rows. A row note lives in
+            // this closure, so nothing outside it can tear it down.
+            const killPinnedHere = () => killAdj("pinned");
+            this._adjKillPinned = killPinnedHere;
+            listEntry._killPinned = killPinnedHere;
             const makeAdj = async (id, row, makePinned) => {
                 const existing = makePinned ? this._adjPinned : this._adjHover;
                 if (existing && existing.id === id) return;
@@ -9507,6 +9554,9 @@ class StepInterfaceObsidian {
                     });
                 }
 
+                // Pinning a row note retires any note pinned elsewhere; this
+                // list is its parent and stays.
+                if (makePinned && this._retirePins) this._retirePins("adj");
                 const note = await this.openBarPopover(webviewEl, { id, typed: true }, !!makePinned, {
                     adjacent: { left, top, width },
                     suppressHoverClose: true

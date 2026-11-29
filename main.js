@@ -13,11 +13,15 @@ const LOCAL_STEP_BASE = "http://localhost:8989/";
  * @property {string[]} localVersions - Active versions toggled in search modal and used in links
  */
 
+// Colour used when a list or folder category has none of its own. Notes
+// outside a list or folder category are not scanned at all, so there is no
+// vault-wide bar colour any more.
+const FALLBACK_BAR_COLOUR = "#17758f";
+
 /** @type {StepBibleLinkerSettings} */
 const DEFAULT_SETTINGS = {
     globalVersions: ["ESV", "THOT", "SBLG"],
     localVersions: ["ESV", "THOT", "SBLG"],
-    noteLinesColour: "#17758f",
     typedColours: {},
     // A list file's default source: new sections filed into that list start
     // with this source in their heading, unless the editor changes it.
@@ -26,7 +30,8 @@ const DEFAULT_SETTINGS = {
     noteTypesFolder: "",
     // Per-folder settings for ordinary notes, keyed by vault folder path.
     // A note takes the settings of its closest configured ancestor folder.
-    // Each entry: { mainPassage: boolean, colour: string, template: string }.
+    // Each entry: { colour, template, refPlacement, srcPlacement } — where
+    // notes in the folder keep their passage and their source.
     folderSettings: {},
     // Skip the text popout when the verses are already on the STEP page.
     popoutVisiblePassages: true,
@@ -140,17 +145,10 @@ function refFromLinkTarget(target) {
 }
 
 // The canonical range a raw reference covers ("Numbers.22.22",
-// "Numbers.22-Numbers.24"), or null when it can't be read.
+// "Numbers.22-Numbers.24", "Genesis.1.1-1.3"), or null when it can't be read.
 function canonSpanOfRef(raw) {
     if (!raw) return null;
-    const parts = String(raw).split("-").map(s => s.trim());
-    const left = parts[0];
-    let right = parts[1] || "";
-    const lp = left.split(".");
-    if (right && !right.includes(".")) {
-        right = lp.length >= 3 ? [lp[0], lp[1], right].join(".") : [lp[0], right].join(".");
-    }
-    const b = canonBounds(right ? left + "-" + right : left);
+    const b = canonBounds(normaliseRefRange(raw));
     return b ? { start: b.start, span: b.end - b.start } : null;
 }
 
@@ -803,32 +801,747 @@ function parseTypedFile(text, fileBasename) {
 // for reading: the heading is what separates them, so one blank line is enough.
 const LIST_SEPARATOR_WRITE_BLANKS = 1;
 
-// Put a reference at the top of a new note built from a template. If the file
-// opens with frontmatter, the reference goes on the first line after it — a
-// reference appended to the opening "---" would corrupt the properties block.
-// Otherwise it goes on line 1, after whatever the template already has there.
-function applyReferenceToFirstLine(text, refMd) {
+// A source as markdown. A link stays as written; plain text becomes a link,
+// because that is what the source field means everywhere else.
+function sourceMarkdown(source) {
+    const s = String(source == null ? "" : source).trim();
+    if (!s) return "";
+    if (/^\[\[[^\]]+\]\]$/.test(s) || /^\[[^\]]+\]\([^)]*\)$/.test(s)) return s;
+    return `[[${s}]]`;
+}
+
+// The frontmatter block of a note, as text, or "".
+function frontmatterBlock(text) {
+    const lines = String(text == null ? "" : text).split(/\r?\n/);
+    if (!lines.length || !/^[-]{3,}[ \t]*$/.test(lines[0])) return "";
+    for (let i = 1; i < lines.length; i++) {
+        if (/^([-]{3,}|\.\.\.)[ \t]*$/.test(lines[i])) return lines.slice(1, i).join("\n");
+    }
+    return "";
+}
+
+// A folder-category note IS the segment, so its title is the note's own title:
+// frontmatter "title" when set, otherwise the file name. Never the reference.
+function noteTitleOf(file, text) {
+    const fm = frontmatterBlock(text);
+    if (fm) {
+        const m = fm.match(/^title[ \t]*:[ \t]*(.+)$/im);
+        if (m) {
+            const v = m[1].trim().replace(/^["']|[\"']$/g, "").trim();
+            if (v) return v;
+        }
+    }
+    return file && file.basename ? file.basename : "";
+}
+
+// Where a note states its source: a link, on its own line or following the
+// note's reference on that line. There is no "Source:" label any more — the
+// line is just the link. To keep prose from being mistaken for a source, a
+// whole-line link is only a source when that is the line the folder puts it
+// on (see folderSourceHit); on a shared line it must come straight after the
+// reference.
+function sourceMarkerAt(line) {
+    const text = String(line == null ? "" : line);
+    // Notes written before the label was dropped still say "Source: <link>".
+    // It is read, so those notes keep their source, and removed on the next
+    // save — the label is never written again.
+    const legacyWhole = text.match(/^([\s>]*[*_]{0,3})Source:[ \t]*(\[\[[^\]]+\]\]|\[[^\]]+\]\([^)]*\))[*_]{0,3}[ \t]*$/i);
+    if (legacyWhole) {
+        const at = legacyWhole[1].length;
+        return { index: at, end: text.length, value: legacyWhole[2], at: at, share: false };
+    }
+    // A whole line that is a link — but never a STEP reference link, which is
+    // the note's passage, not its source. The source itself is a bare link,
+    // so a wikilink here IS the source.
+    const isRefLink = (s) => /reference=/.test(s);
+    const whole = text.match(/^[\s>]*[*_]{0,3}(\[\[[^\]]+\]\]|\[[^\]]+\]\([^)]*\))[*_]{0,3}\s*$/);
+    if (whole && !isRefLink(whole[1])) {
+        const at = text.indexOf(whole[1]);
+        return { index: 0, end: text.length, value: whole[1], at: at, share: false };
+    }
+    // After the reference link that shares the line: "<reference> [[Source]]",
+    // with or without the old "Source:" label. A link that is itself a
+    // reference is never the source: a line of two passages (no source at all)
+    // must not have its last one read as one.
+    const shared = text.match(/(?:^|[ \t])([*_]{0,3})(?:Source:[ \t]*)?(\[\[[^\]]+\]\]|\[[^\]]+\]\([^)]*\))([*_]{0,3})[ \t]*$/i);
+    if (shared && !isRefLink(shared[2])) {
+        const at = text.lastIndexOf(shared[2], shared.index + shared[0].length);
+        const before = text.slice(0, at);
+        if (refsInLine(before).length) {
+            return { index: at, end: at + shared[2].length, value: shared[2], at: at, share: true };
+        }
+    }
+    return null;
+}
+
+// A line holding nothing but whitespace and blockquote markers.
+function isBlankLine(line) {
+    return !String(line == null ? "" : line).replace(/[>\s]/g, "");
+}
+
+// Drop a line, and the blank it leaves stranded: removing a source-only line
+// should not leave an empty gap where it was.
+function removeLineAt(lines, i) {
+    lines.splice(i, 1);
+    if (i < lines.length && isBlankLine(lines[i]) && (i === 0 || isBlankLine(lines[i - 1]))) {
+        lines.splice(i, 1);
+    }
+}
+
+// A line with its source marker set to `md`, keeping anything before it — the
+// reference, when the two share a line. Empty `md` drops the marker instead.
+function writeSourceOnLine(line, md) {
+    const text = String(line == null ? "" : line);
+    const m = sourceMarkerAt(text);
+    if (m) {
+        // A shared line may still carry the old "Source:" label; drop it with
+        // the value, whether the source is replaced or removed.
+        let prefix = text.slice(0, m.index);
+        if (m.share) prefix = prefix.replace(/([*_]{0,3})Source:[ \t]*$/i, "$1");
+        const out = md ? prefix + md : prefix;
+        return out.replace(/[ \t]+$/, "");
+    }
+    if (!md) return text;
+    const base = text.replace(/\s+$/, "");
+    return (base ? base + " " : "") + md;
+}
+
+// A note with its source marker removed, dropping the line if nothing else
+// was on it. Only the place the folder names is touched: a link elsewhere in
+// the note is prose and stays. A footnote source is taken out of its
+// definition line instead, leaving the definition and its text in place.
+function removeSourceFromText(text, placement) {
+    const doc = String(text == null ? "" : text);
+    const place = placementOf(placement, DEFAULT_SRC_PLACEMENT);
+    if (place === "none") return doc;
+    const lines = doc.split(/\r?\n/);
+    const idx = placementLineIndex(lines, place);
+    if (idx < 0) return doc;
+    if (place === "footnote") {
+        const hit = sourceInFootnoteLine(lines[idx]);
+        if (!hit) return doc;
+        lines[idx] = (lines[idx].slice(0, hit.start) + lines[idx].slice(hit.end))
+            .replace(/[ \t]{2,}/g, " ").replace(/[ \t]+$/, "");
+        return lines.join("\n");
+    }
+    if (!sourceMarkerAt(lines[idx])) return doc;
+    const line = writeSourceOnLine(lines[idx], "");
+    if (!isBlankLine(line)) lines[idx] = line;
+    else removeLineAt(lines, idx);
+    return lines.join("\n");
+}
+
+// ---------------------------------------------------------------------------
+// Where a folder category keeps a note's passage and source.
+//
+// Each folder category names one of three places for each: "top" (the first
+// line of the note body), "bottom" (the last line of prose, above any
+// footnotes) or "footnote" (inside the first footnote definition).
+// Writing and reading both go through the helpers below, so the two can never
+// disagree about where the reference is.
+// Where a folder keeps a note's reference and source: on the first line or
+// the last. A setting saved as anything else (an old "frontmatter") falls back
+// to these defaults rather than drawing nothing.
+// "none" is a real choice: the folder keeps no passage (or no source) at all,
+// and the note's field is left out of the editor.
+const PLACEMENTS = ["top", "bottom", "footnote", "none"];
+const PLACEMENT_LABELS = { top: "First line", bottom: "Last line", footnote: "First footnote", none: "None" };
+const DEFAULT_REF_PLACEMENT = "top";
+const DEFAULT_SRC_PLACEMENT = "bottom";
+
+function placementOf(value, fallback) {
+    const v = String(value == null ? "" : value).trim().toLowerCase();
+    return PLACEMENTS.indexOf(v) >= 0 ? v : fallback;
+}
+
+// A footnote definition: "[^1]: text", indented by at most three spaces.
+const FOOTNOTE_DEF = /^[ \t]{0,3}\[\^([^\]\s]+)\]:/;
+
+function isFootnoteDefLine(line) {
+    return FOOTNOTE_DEF.test(String(line == null ? "" : line));
+}
+
+// Where a trailing block of footnote definitions begins, or lines.length when
+// the note has none. Continuation lines (indented under a definition) belong
+// to the block. "Last line" means the last line of prose, above this block,
+// so a note reads prose, source, footnotes.
+function trailingFootnoteStart(lines) {
+    let i = lines.length - 1;
+    while (i >= 0 && !lines[i].trim()) i--;
+    let start = lines.length;
+    let inBlock = false;
+    while (i >= 0) {
+        if (isFootnoteDefLine(lines[i])) { start = i; inBlock = true; i--; continue; }
+        if (inBlock && /^[ \t]+\S/.test(lines[i])) { i--; continue; }
+        break;
+    }
+    return start;
+}
+
+// The last line of prose: the last non-blank line above any footnote block.
+function lastProseIndex(lines) {
+    const start = trailingFootnoteStart(lines);
+    for (let i = start - 1; i >= 0; i--) if (lines[i].trim()) return i;
+    return -1;
+}
+
+// A fresh footnote label: the smallest number the note is not already using.
+function nextFootnoteLabel(lines) {
+    const used = new Set();
+    for (const l of lines) {
+        const m = String(l).match(FOOTNOTE_DEF);
+        if (m) used.add(m[1]);
+        for (const r of String(l).matchAll(/\[\^([^\]\s]+)\](?!:)/g)) used.add(r[1]);
+    }
+    for (let n = 1; n < 1000; n++) if (!used.has(String(n))) return String(n);
+    return String(Date.now());
+}
+
+// The source link inside a footnote definition line — the last link that is
+// not a STEP reference. Null when there is none.
+function sourceInFootnoteLine(line) {
+    const text = String(line == null ? "" : line);
+    if (!FOOTNOTE_DEF.test(text)) return null;
+    let last = null;
+    for (const m of text.matchAll(/\[\[[^\]]+\]\]|\[[^\]]+\]\([^)]*\)/g)) {
+        if (/reference=/.test(m[0])) continue;
+        last = m;
+    }
+    if (!last) return null;
+    return { start: last.index, end: last.index + last[0].length, value: last[0] };
+}
+
+// Put a line at the end of the prose, above any trailing footnote block.
+function insertAboveFootnotes(lines, line) {
+    const start = trailingFootnoteStart(lines);
+    let at = start;
+    while (at > 0 && !lines[at - 1].trim()) at--;
+    // The blanks stepped over would otherwise be pushed below the new line.
+    if (start > at) lines.splice(at, start - at);
+    const block = [line, ""];
+    if (at > 0 && lines[at - 1].trim()) block.unshift("");
+    lines.splice(at, 0, ...block);
+    return lines;
+}
+
+// Write a passage or source into the note's first footnote definition, making
+// one when the note has none. The definition's own text is kept: the link is
+// appended to it, never written over it.
+function addToFirstFootnote(lines, md) {
+    if (!md) return lines;
+    const idx = lines.findIndex(isFootnoteDefLine);
+    if (idx >= 0) {
+        const line = lines[idx].replace(/\s+$/, "");
+        lines[idx] = line + " " + md;
+        return lines;
+    }
+    // No footnote yet: anchor one on the first line of prose and define it at
+    // the foot of the note. A line holding only the passage or the source is
+    // not prose — the marker would strand there when those become fields.
+    const label = nextFootnoteLabel(lines);
+    const fm = frontmatterRange(lines);
+    const proseOnly = (line) => String(line)
+        .replace(/\[[^\]]+\]\([^)]*reference=[^)]*\)/g, "")
+        .replace(/^[\s>]*\[\[[^\]]+\]\][\s]*$/, "")
+        .replace(/[()\[\]\s]/g, "").length > 0;
+    let at = fm ? fm.close + 1 : 0;
+    while (at < lines.length && (!lines[at].trim() || !proseOnly(lines[at]))) at++;
+    if (at < lines.length) lines[at] = lines[at].replace(/\s+$/, "") + " " + "[^" + label + "]";
+    else {
+        // Nothing to anchor it to: keep the marker a paragraph of its own
+        // rather than gluing it to the last line.
+        const tail = lines.length && lines[lines.length - 1].trim();
+        if (tail) lines.push("");
+        lines.push("[^" + label + "]");
+    }
+    let end = lines.length;
+    while (end > 0 && !lines[end - 1].trim()) end--;
+    const block = [];
+    if (end > 0) block.push("");
+    block.push("[^" + label + "]: " + md);
+    lines.splice(end, 0, ...block);
+    return lines;
+}
+
+// The source a note states, read from the place its folder puts it, and from
+// that place only. Nothing else in the note is a source: a link on another
+// line is prose, and a link in a footnote is the source only when the folder
+// names the footnote. That is what makes a change of setting take effect at
+// once — the note is not consulted for a fallback, only re-read.
+function folderSourceHit(text, settings) {
+    const place = placementOf((settings || {}).srcPlacement, DEFAULT_SRC_PLACEMENT);
+    if (place === "none") return null;
+    const lines = String(text == null ? "" : text).split(/\r?\n/);
+    const idx = placementLineIndex(lines, place);
+    if (idx < 0) return null;
+    if (place === "footnote") {
+        const hit = sourceInFootnoteLine(lines[idx]);
+        if (!hit) return null;
+        return { line: idx, start: hit.start, end: hit.end, value: hit.value, share: false, footnote: true };
+    }
+    const m = sourceMarkerAt(lines[idx]);
+    if (!m) return null;
+    const at = m.at != null ? m.at : m.index;
+    const end = m.value != null ? at + String(m.value).length : m.end;
+    return { line: idx, start: at, end, value: m.value, share: !!m.share, footnote: false };
+}
+
+// The line range of a note's frontmatter block: { open, close }, or null.
+function frontmatterRange(lines) {
+    if (!lines.length || !/^[-]{3,}[ \t]*$/.test(lines[0])) return null;
+    for (let i = 1; i < lines.length; i++) {
+        if (/^([-]{3,}|\.\.\.)[ \t]*$/.test(lines[i])) return { open: 0, close: i };
+    }
+    return null;
+}
+
+// A reference written as text — "Numbers 22.22", "1 Samuel 3:1-5", or the
+// dotted "Numbers.22.22" — as the dotted form the rest of the plugin uses.
+// Null when it is not a reference at all.
+function refRawFromValue(value) {
+    const s = String(value == null ? "" : value)
+        .replace(/^\[\[|\]\]$/g, "")
+        .replace(/^["'“”]|["'“”]$/g, "")
+        .trim();
+    if (!s) return null;
+    const escape = (t) => String(t).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    // A book name as the rest of the plugin writes it: "1 Samuel", "1Sam"
+    // and "1samuel" all come back "1Samuel". Null when it is not a book.
+    const map = BibleInformation.getBookMap();
+    const canon = (name) => {
+        const raw = String(name == null ? "" : name).trim().replace(/\s+/g, " ");
+        const hit = map[raw.toLowerCase()];
+        if (hit) return hit.replace(/\s+/g, "");
+        const flat = raw.replace(/\s+/g, "").toLowerCase();
+        const byOrder = BibleInformation.getBookOrder().find(b => b.toLowerCase() === flat);
+        return byOrder || null;
+    };
+    // The longest book name at the start wins, so "1 Samuel" beats "Samuel".
+    // Book names have no space before the number ("1Samuel"), so one is
+    // allowed between a leading number and the name.
+    const books = BibleInformation.getBookOrder().slice().sort((a, b) => b.length - a.length);
+    const book = books.find(b => new RegExp("^" + escape(b).replace(/^(\d)(?=[A-Za-z])/, "$1\\s*") + "(?![A-Za-z])", "i").test(s));
+    if (!book) return null;
+    const ate = s.match(new RegExp("^" + escape(book).replace(/^(\d)(?=[A-Za-z])/, "$1\\s*"), "i"))[0];
+    const name = canon(ate) || canon(book);
+    if (!name) return null;
+    const rest = s.slice(ate.length).trim().replace(/^[,.]\s*/, "");
+    const m = rest.match(/^(\d+)(?:\s*[:.]\s*(\d+))?(?:\s*-\s*(.+))?$/);
+    if (!m) return name;
+    const base = `${name}.${m[1]}` + (m[2] ? `.${m[2]}` : "");
+    if (!m[3]) return base;
+    const right = m[3].trim().replace(/\s*[:.]\s*/g, ".").replace(/\s+/g, ".");
+    return `${base}-${right}`;
+}
+
+// The references a line carries, as STEP links — { raw, text } each.
+function refsInLine(line) {
+    const out = [];
+    for (const m of String(line == null ? "" : line).matchAll(/\[([^\]]+)\]\(([^)]*reference=[^)]*)\)/g)) {
+        let raw = m[2].trim();
+        try { raw = decodeURIComponent(raw); } catch (e) { /* as written */ }
+        const at = raw.indexOf("reference=");
+        if (at < 0) continue;
+        const value = raw.slice(at + "reference=".length).split("&")[0].trim();
+        if (!value) continue;
+        out.push({ raw: value, text: String(m[1] || "").trim() });
+    }
+    return out;
+}
+
+// Write a new folder note's passage and source where the folder puts them.
+//
+// "First line" and "Last line" each name ONE line of the note's prose: when
+// both the reference and the source are placed there they share it, reference
+// first, rather than taking a line each. "Last line" means the last line of
+// prose — above a trailing footnote block, so the note reads prose, source,
+// footnotes. "First footnote" writes into the first footnote definition,
+// creating one when the note has none.
+function applyNotePlacements(text, opts) {
+    const o = opts || {};
+    let doc = String(text == null ? "" : text);
+    const refPlacement = placementOf(o.refPlacement, DEFAULT_REF_PLACEMENT);
+    const srcPlacement = placementOf(o.srcPlacement, DEFAULT_SRC_PLACEMENT);
+    // A folder set to None writes no passage (or no source) at all.
+    const refLines = refPlacement === "none" ? [] : (o.refLines || []).filter(Boolean);
+    const srcMd = srcPlacement === "none" ? "" : sourceMarkdown(o.source);
+
+    const lineFor = (refs, src) => {
+        const parts = [];
+        if (refs.length) parts.push(refs.join(" "));
+        if (src) parts.push(src);
+        return parts.join(" ");
+    };
+    const topLine = lineFor(refPlacement === "top" ? refLines : [], srcPlacement === "top" ? srcMd : "");
+    const botLine = lineFor(refPlacement === "bottom" ? refLines : [], srcPlacement === "bottom" ? srcMd : "");
+    const footLine = lineFor(refPlacement === "footnote" ? refLines : [], srcPlacement === "footnote" ? srcMd : "");
+
+    // The note is rebuilt from its fields, so a source it already carried goes
+    // first: it would otherwise appear twice.
+    if (srcPlacement !== "none") doc = removeSourceFromText(doc, srcPlacement);
+
+    // First line: the note's first line of prose — above a template, when
+    // there is one.
+    if (topLine) {
+        const lines = doc.trim() ? doc.split(/\r?\n/) : [];
+        const fm = frontmatterRange(lines);
+        let at = fm ? fm.close + 1 : 0;
+        while (at < lines.length && !lines[at].trim()) at++;
+        const block = [];
+        // Only need a blank under the frontmatter when the note did not
+        // already leave one.
+        if (fm && at === fm.close + 1) block.push("");
+        block.push(topLine);
+        if (at < lines.length) block.push("");
+        lines.splice(at, 0, ...block);
+        doc = lines.join("\n");
+    }
+
+    // Last line: the last line of prose, above any trailing footnotes.
+    if (botLine) {
+        const lines = doc.trim() ? doc.split(/\r?\n/) : [];
+        insertAboveFootnotes(lines, botLine);
+        doc = lines.join("\n");
+    }
+
+    // First footnote: into the definition, keeping whatever it already says.
+    if (footLine) {
+        const lines = doc.trim() ? doc.split(/\r?\n/) : [];
+        addToFirstFootnote(lines, footLine);
+        doc = lines.join("\n");
+    }
+    return doc;
+}
+
+// The text the popout shows for a folder-category note: the note with its
+// passage and source taken out, because those two are already in the bar. Only
+// the values actually read are removed — a reference anywhere else is a
+// crosslink and stays in the prose. A folder set to None removes nothing.
+function folderNoteBodyForEdit(text, settings) {
+    const s = settings || {};
+    const refPlace = placementOf(s.refPlacement, DEFAULT_REF_PLACEMENT);
+    const srcPlace = placementOf(s.srcPlacement, DEFAULT_SRC_PLACEMENT);
+    let doc = String(text == null ? "" : text);
+    // The source first: on a shared line it leaves the passage behind.
+    if (srcPlace !== "none") doc = removeSourceFromText(doc, srcPlace);
+    if (refPlace !== "none") {
+        const lines = doc.split(/\r?\n/);
+        const idx = placementLineIndex(lines, refPlace);
+        if (idx >= 0 && refsInLine(lines[idx]).length) {
+            if (isFootnoteDefLine(lines[idx])) {
+                // Keep the definition and whatever it says; drop only the links.
+                lines[idx] = stripRefLinks(lines[idx]);
+            } else {
+                // The line goes when it held nothing but the passage, which is
+                // how the writer puts it there; any other text stays.
+                const rest = stripRefLinks(lines[idx]);
+                if (isBlankLine(rest) || !rest.replace(/[()\[\]\s]/g, "")) removeLineAt(lines, idx);
+                else lines[idx] = rest;
+            }
+            doc = lines.join("\n");
+        }
+    }
+    return doc.replace(/^\s*\n/, "").replace(/\s+$/, "");
+}
+
+// The one line a folder note's passage or source is read from: exactly the
+// place the folder names, and no other. A note with no reference there has no
+// main passage at all — every reference it holds is a crosslink. -1 for
+// "none", and for a note whose placement line does not exist yet.
+function placementLineIndex(lines, placement) {
+    const place = placementOf(placement, DEFAULT_REF_PLACEMENT);
+    if (place === "none") return -1;
+    if (place === "footnote") return lines.findIndex(isFootnoteDefLine);
+    // The last line of prose, not the footnotes below it.
+    if (place === "bottom") return lastProseIndex(lines);
+    const fm = frontmatterRange(lines);
+    for (let i = fm ? fm.close + 1 : 0; i < lines.length; i++) {
+        if (lines[i].trim()) return i;
+    }
+    return -1;
+}
+
+// The references a folder note states as its own passage, read from that one
+// line. Several references there each draw their own bar.
+function folderMainRefs(text, settings) {
+    const s = settings || {};
+    const lines = String(text == null ? "" : text).split(/\r?\n/);
+    const idx = placementLineIndex(lines, s.refPlacement);
+    if (idx < 0) return [];
+    return refsInLine(lines[idx]);
+}
+
+// The source a folder note states: a bare link on the note's line, after the
+// reference on a shared line, or inside the first footnote. Nothing labels it,
+// so prose is left alone.
+function folderSourceOf(text, settings) {
+    const hit = folderSourceHit(text, settings);
+    return hit ? hit.value : "";
+}
+
+// The lines of a folder note that hold its passage and source — the ones the
+// editor tints, and the ones its labels stand for. The placement rules are the
+// reader's, so a highlight never sits on a line the value is not read from.
+// The lines a folder note's passage and source are read from — the ones the
+// editor tints. The placement rules are the reader's, so a highlight never
+// sits on a line the value is not read from, and a reference anywhere else is
+// a crosslink and stays untinted.
+function folderFieldLineIndices(text, settings) {
+    const s = settings || {};
+    const lines = String(text == null ? "" : text).split(/\r?\n/);
+    const ref = new Set();
+    const src = new Set();
+    const refLine = placementLineIndex(lines, s.refPlacement);
+    if (refLine >= 0 && refsInLine(lines[refLine]).length) ref.add(refLine);
+    if (placementOf(s.srcPlacement, DEFAULT_SRC_PLACEMENT) === "none") return { ref, src };
+    const hit = folderSourceHit(text, s);
+    if (hit) src.add(hit.line);
+    return { ref, src };
+}
+
+// The spans of a folder note the editor tints: the reference links it reads as
+// its passage, and the link it reads as its source. Only the characters that
+// are actually read are tinted — a #bible tag sharing the line, a footnote's
+// own prose, or a note's words around an inline link stay untouched. Offsets
+// are absolute in the document.
+function folderFieldRanges(text, settings) {
     const doc = String(text == null ? "" : text);
     const lines = doc.split(/\r?\n/);
-    const fmClose = (() => {
-        if (!lines.length || !/^[-]{3,}[ \t]*$/.test(lines[0])) return -1;
-        for (let i = 1; i < lines.length; i++) {
-            if (/^([-]{3,}|\.\.\.)[ \t]*$/.test(lines[i])) return i;
+    const offsets = [];
+    let pos = 0;
+    for (const l of lines) { offsets.push(pos); pos += l.length + 1; }
+    // A link written as "(...)" — which is how this plugin writes a passage —
+    // is tinted with its parentheses: they are part of the mark, and a
+    // half-tinted bracket reads as a mistake.
+    const widen = (line, from, to) => {
+        if (line[from - 1] === "(" && line[to] === ")") return { from: from - 1, to: to + 1 };
+        return { from, to };
+    };
+    const idx = folderFieldLineIndices(doc, settings);
+    const ref = [];
+    idx.ref.forEach((i) => {
+        for (const m of lines[i].matchAll(/\[([^\]]+)\]\(([^)]*reference=[^)]*)\)/g)) {
+            const span = widen(lines[i], m.index, m.index + m[0].length);
+            ref.push({ from: offsets[i] + span.from, to: offsets[i] + span.to });
         }
-        return -1;
-    })();
-    const at = fmClose >= 0 ? fmClose + 1 : 0;
-    if (at >= lines.length) {
-        // The template is empty (or frontmatter only): the reference is line 1
-        // of the body, with one blank line after the properties block.
-        const out = lines.slice();
-        if (fmClose >= 0) out.push("");
-        out.push(refMd);
-        return out.join("\n");
+    });
+    const src = [];
+    {
+        // The source is one span on one line, as the reader found it, so the
+        // grey tint cannot drift from the value the bar reads.
+        const hit = folderSourceHit(doc, settings);
+        if (hit && hit.end > hit.start) {
+            const line = lines[hit.line];
+            const span = widen(line, hit.start, hit.end);
+            src.push({ from: offsets[hit.line] + span.from, to: offsets[hit.line] + span.to });
+        }
     }
-    const first = lines[at];
-    lines[at] = first.trim() ? first.replace(/\s+$/, "") + " " + refMd : refMd;
+    return { ref, src };
+}
+
+// The bits of CodeMirror the highlight needs, required lazily: a runtime that
+// does not expose them loses only the tint, never the editor.
+let STEP_CM_MODS;
+function stepCodemirror() {
+    if (STEP_CM_MODS !== undefined) return STEP_CM_MODS;
+    try {
+        STEP_CM_MODS = { view: require("@codemirror/view"), state: require("@codemirror/state") };
+    } catch (e) { STEP_CM_MODS = null; }
+    return STEP_CM_MODS;
+}
+
+// Tint the lines holding a folder note's passage and source, so they read as
+// fields while staying ordinary, editable text. Nothing is written to the
+// file; the tint is drawn over it and follows edits.
+function highlightFolderFields(editor, getSettings) {
+    const mods = stepCodemirror();
+    const view = editor && editor.cm;
+    if (!mods || !view) return;
+    const settingsOf = typeof getSettings === "function" ? getSettings : () => getSettings;
+    // The tint is rebuilt whenever the note or the settings change, so a
+    // folder whose placement was just changed re-reads every open note at
+    // once — without the note being touched.
+    const redraw = () => {
+        if (view.__stepFieldRedrawEffect) {
+            try { view.dispatch({ effects: view.__stepFieldRedrawEffect.of(null) }); return; } catch (e) { /* fall through */ }
+        }
+    };
+    view.__stepFieldRedraw = redraw;
+    if (view.__stepFieldHighlight) return;
+    const { Decoration, ViewPlugin } = mods.view;
+    const { StateEffect } = mods.state;
+    const forceRedraw = StateEffect.define();
+    view.__stepFieldRedrawEffect = forceRedraw;
+    const build = (doc) => {
+        const found = folderFieldRanges(doc, settingsOf());
+        const marks = [];
+        for (const r of found.ref) marks.push({ from: r.from, to: r.to, cls: "step-note-ref-mark" });
+        for (const r of found.src) marks.push({ from: r.from, to: r.to, cls: "step-note-src-mark" });
+        marks.sort((a, b) => a.from - b.from || a.to - b.to);
+        const ranges = marks
+            .filter(r => r.to > r.from && r.to <= doc.length)
+            .map(r => Decoration.mark({ class: r.cls }).range(r.from, r.to));
+        return Decoration.set(ranges, true);
+    };
+    const plugin = ViewPlugin.fromClass(class {
+        constructor(v) { this.decorations = build(v.state.doc.toString()); }
+        update(u) {
+            const forced = u.transactions.some(t => t.effects.some(e => e.is(forceRedraw)));
+            if (u.docChanged || forced) this.decorations = build(u.state.doc.toString());
+        }
+    }, { decorations: (v) => v.decorations });
+    try {
+        view.dispatch({ effects: StateEffect.appendConfig.of(plugin) });
+        view.__stepFieldHighlight = true;
+    } catch (e) { /* no tint; the labels still show and update */ }
+}
+
+// Ask a decorated editor to redraw its tint with the current settings.
+function redrawFolderFields(editor) {
+    const view = editor && editor.cm;
+    if (!view || !view.__stepFieldRedraw) return;
+    try {
+        view.__stepFieldRedraw();
+    } catch (e) { /* the editor is gone; nothing to redraw */ }
+}
+
+// A folder note's text with its source set where the folder puts it, and
+// removed from wherever else it was written. A source sharing a line with the
+// reference stays on that line, so "First line" means one line holding both.
+// Only the line the folder names is written: a note keeps no second place for
+// its source, which is what lets the setting be changed at any time without
+// rewriting a single note.
+function setSourceAtPlacement(text, placement, source) {
+    const doc = String(text == null ? "" : text);
+    const md = sourceMarkdown(source);
+    const place = placementOf(placement, DEFAULT_SRC_PLACEMENT);
+    // The folder keeps no source: there is nowhere for one to go.
+    if (place === "none") return doc;
+
+    if (place === "footnote") {
+        const lines = doc.trim() ? doc.split(/\r?\n/) : [];
+        const idx = lines.findIndex(isFootnoteDefLine);
+        const hit = idx >= 0 ? sourceInFootnoteLine(lines[idx]) : null;
+        if (hit) {
+            const line = lines[idx].slice(0, hit.start) + md + lines[idx].slice(hit.end);
+            lines[idx] = line.replace(/[ \t]{2,}/g, " ").replace(/[ \t]+$/, "");
+            return lines.join("\n");
+        }
+        if (!md) return doc;
+        addToFirstFootnote(lines, md);
+        return lines.join("\n");
+    }
+
+    const lines = doc.trim() ? doc.split(/\r?\n/) : [];
+    const idx = placementLineIndex(lines, place);
+    if (idx >= 0) {
+        // The line is there: the source joins it, beside the reference and any
+        // tags, or goes when the field is emptied.
+        if (!md && !sourceMarkerAt(lines[idx])) return doc;
+        const line = writeSourceOnLine(lines[idx], md);
+        if (!isBlankLine(line)) lines[idx] = line;
+        else removeLineAt(lines, idx);
+        return lines.join("\n");
+    }
+    if (!md) return doc;
+
+    const fm = frontmatterRange(lines);
+    if (place === "top") {
+        let at = fm ? fm.close + 1 : 0;
+        while (at < lines.length && !lines[at].trim()) at++;
+        const block = [];
+        if (fm && at === fm.close + 1) block.push("");
+        block.push(md);
+        if (at < lines.length) block.push("");
+        lines.splice(at, 0, ...block);
+        return lines.join("\n");
+    }
+    // Last line: the last line of prose, above any trailing footnotes.
+    insertAboveFootnotes(lines, md);
     return lines.join("\n");
+}
+
+// A folder note's passage links, and the parentheses written around them, so
+// a line can be rewritten without them. The parentheses go first: a bare
+// match would leave "()" behind.
+const REF_LINK_WITH_PARENS = /\(\[[^\]]+\]\([^)]*reference=[^)]*\)\)/g;
+const REF_LINK_BARE = /\[[^\]]+\]\([^)]*reference=[^)]*\)/g;
+function stripRefLinks(line) {
+    return String(line == null ? "" : line)
+        .replace(REF_LINK_WITH_PARENS, "")
+        .replace(REF_LINK_BARE, "")
+        // A link written with its own parentheses leaves an empty pair behind.
+        .replace(/\(\s*\)/g, "")
+        .replace(/[ \t]{2,}/g, " ")
+        .replace(/[ \t]+$/, "");
+}
+
+// A folder note's text with its passage set where the folder puts it, taken
+// out of wherever it was written. A source sharing the line stays on it, so
+// "First line" still holds both. `refMd` is the links joined with spaces.
+function setReferenceAtPlacement(text, placement, refMd) {
+    const doc = String(text == null ? "" : text);
+    const md = String(refMd == null ? "" : refMd).trim();
+    const place = placementOf(placement, DEFAULT_REF_PLACEMENT);
+    // The folder keeps no passage: there is nowhere for one to go.
+    if (place === "none") return doc;
+    const lines = doc.split(/\r?\n/);
+    const fm = frontmatterRange(lines);
+    const at = placementLineIndex(lines, place);
+    const holdsRefs = at >= 0 && refsInLine(lines[at]).length > 0;
+
+    // A footnote definition keeps its "[^1]:" label, and anything else it
+    // says: only the links in it change.
+    if (holdsRefs && isFootnoteDefLine(lines[at])) {
+        const m = lines[at].match(/^([ \t]{0,3}\[\^[^\]\s]+\]:[ \t]*)([\s\S]*)$/);
+        if (m) {
+            const rest = stripRefLinks(m[2]).trim();
+            lines[at] = (m[1] + (md ? (rest ? md + " " + rest : md) : rest)).replace(/[ \t]+$/, "");
+            return lines.join("\n");
+        }
+    }
+
+    if (holdsRefs) {
+        const rest = stripRefLinks(lines[at]).trim();
+        if (!md && !rest) { removeLineAt(lines, at); return lines.join("\n"); }
+        lines[at] = md ? (rest ? md + " " + rest : md) : rest;
+        return lines.join("\n");
+    }
+    // No passage on the placement line: one is written there, exactly as a new
+    // note's is, so the text and the field agree about where it lives.
+    if (!md) return doc;
+
+    if (place === "footnote") {
+        addToFirstFootnote(lines, md);
+        return lines.join("\n");
+    }
+    if (place === "bottom") {
+        insertAboveFootnotes(lines, md);
+        return lines.join("\n");
+    }
+    // First line: above the note's first line of prose, and below frontmatter.
+    let top = fm ? fm.close + 1 : 0;
+    while (top < lines.length && !lines[top].trim()) top++;
+    const block = [];
+    if (fm && top === fm.close + 1) block.push("");
+    block.push(md);
+    if (top < lines.length) block.push("");
+    lines.splice(top, 0, ...block);
+    return lines.join("\n");
+}
+
+// Put text back into the note's editor without rebuilding it: a replacement
+// of the whole document would drop the scroll position and the undo history.
+function replaceEditorText(editor, next) {
+    const text = String(next == null ? "" : next);
+    try {
+        const cm = editor && editor.cm;
+        if (cm && cm.state && cm.dispatch) {
+            cm.dispatch({ changes: { from: 0, to: cm.state.doc.length, insert: text } });
+            return true;
+        }
+    } catch (e) { /* fall back to the editor API */ }
+    try { editor.setValue(text); return true; } catch (e) { return false; }
 }
 
 // Every section in a list note: its heading line, the reference it carries,
@@ -935,6 +1648,30 @@ function removeListSection(text, index) {
     return out.join("\n") + (out.length ? "\n" : "");
 }
 
+// Whether a range's right-hand side names a book of its own. Book
+// resolution decides, not the presence of a dot: "1.3" is chapter 1 verse 3,
+// not a book called "1".
+function isCanonBookName(name) {
+    return BibleInformation.getBookOrder().indexOf(String(name == null ? "" : name).split(".")[0]) >= 0;
+}
+
+// A range whose right side may be abbreviated ("Numbers.22-24",
+// "Genesis.1.1-1.3"). The right side inherits the book, and the chapter when
+// the left side names a verse, so a range is never silently cut to one verse.
+function normaliseRefRange(range) {
+    const parts = String(range == null ? "" : range).split("-").map(s => s.trim()).filter(Boolean);
+    const left = parts[0] || "";
+    if (parts.length < 2) return left;
+    let right = parts[parts.length - 1];
+    if (!isCanonBookName(right)) {
+        const lp = left.split(".");
+        right = right.includes(".")
+            ? [lp[0], right].join(".")
+            : (lp.length >= 3 ? [lp[0], lp[1], right].join(".") : [lp[0], right].join("."));
+    }
+    return left + "-" + right;
+}
+
 function canonBounds(range) {
     if (!range) return null;
     const point = (s) => {
@@ -997,6 +1734,46 @@ class StepBibleLinkerSettingTab extends PluginSettingTab {
         const { containerEl } = this;
         containerEl.empty();
 
+        // A folder row carries two dropdowns, a template field, a colour
+        // picker and a bin. Left to itself the setting row keeps the controls
+        // on one unwrapped line, so the narrow settings pane squeezes the
+        // name and description into a column one letter wide. The row wraps
+        // instead: name and description full width, controls beneath them,
+        // each control wide enough to read.
+        if (!document.getElementById("step-linker-settings-style")) {
+            const style = document.createElement("style");
+            style.id = "step-linker-settings-style";
+            style.textContent = [
+                ".step-folder-row {",
+                "  flex-direction: column;",
+                "  align-items: stretch;",
+                "}",
+                ".step-folder-row .setting-item-info {",
+                "  margin-bottom: 8px;",
+                "}",
+                ".step-folder-row .setting-item-control {",
+                "  flex-wrap: wrap;",
+                "  justify-content: flex-start;",
+                "  gap: 6px;",
+                "}",
+                ".step-folder-row .setting-item-control select {",
+                "  min-width: 104px;",
+                "  flex: 0 0 auto;",
+                "}",
+                ".step-folder-row .setting-item-control input[type='text'] {",
+                "  min-width: 200px;",
+                "  flex: 1 1 200px;",
+                "}",
+                ".step-folder-row .setting-item-control .setting-item-control {",
+                "  flex-wrap: nowrap;",
+                "}",
+                ".step-folder-row select {",
+                "  max-width: 140px;",
+                "}",
+            ].join("\n");
+            document.head.appendChild(style);
+        }
+
         containerEl.createEl("h2", { text: "STEP Bible Linker Settings" });
 
         const serverStatus = new Setting(containerEl)
@@ -1018,7 +1795,7 @@ class StepBibleLinkerSettingTab extends PluginSettingTab {
 
         new Setting(containerEl)
             .setName("Bible notes folder")
-            .setDesc("Vault folder holding one markdown file per note type. Bible references outside this folder are still detected, but will display the entire markdown file, not a single reference section.")
+            .setDesc("Vault folder holding one markdown file per note type (list). Lists and folder categories are the only places notes are scanned for: a note anywhere else draws no bars.")
             .addText(text => {
                 text
                     .setPlaceholder("e.g. Folder/File")
@@ -1034,30 +1811,8 @@ class StepBibleLinkerSettingTab extends PluginSettingTab {
                 });
             });
 
-        // COLOURS SECTION
-        new Setting(containerEl)
-            .setName("Note bar colour")
-            .setDesc("Colour of notes outside Bible notes folder.")
-            .addColorPicker(color => {
-                color
-                    .setValue(this.plugin.settings.noteLinesColour)
-                    .onChange(async (value) => {
-                        this.plugin.settings.noteLinesColour = value;
-                        await this.plugin.saveSettings();
-                    });
-            })
-            .addText(text => {
-                text
-                    .setValue(this.plugin.settings.noteLinesColour)
-                    .setPlaceholder("#17758f")
-                    .onChange(async (value) => {
-                        if (/^#[0-9a-fA-F]{3,8}$/.test(value.trim())) {
-                            this.plugin.settings.noteLinesColour = value.trim();
-                            await this.plugin.saveSettings();
-                            this.plugin.refreshNoteDots();
-                        }
-                    });
-            });
+        // There is no colour setting for notes at large: only lists and folder
+        // categories draw bars, and each of those carries its own colour.
 
         // LISTS SECTION: one row per markdown file in the Bible notes folder.
         // Colour, default source, edit and delete all live here, together with
@@ -1201,9 +1956,9 @@ class StepBibleLinkerSettingTab extends PluginSettingTab {
         // FOLDERS SECTION: notes in these folders are scanned for references and
         // drawn with the folder's settings. The closest parent folder wins; the
         // Bible notes folder is never listed, because its notes are lists.
-        containerEl.createEl("h3", { text: "Folders" });
+        containerEl.createEl("h3", { text: "Folder categories" });
         containerEl.createEl("p", {
-            text: "Notes anywhere in these folders are checked for Bible references. A note in a subfolder uses the settings of its closest parent folder. The Bible notes folder is not listed: notes directly inside it are lists and keep their own per-list colours.",
+            text: "Each folder is a category. A note in one is treated as a single segment of that category: the reference in the place you choose below is the note's main passage, and every other reference in the file is a crosslink to it — even when there is no main passage. A reference that is not in that place is a crosslink, so a note without one there has no main passage at all. Set a place to None to keep no passage (or no source): the note's field disappears from the editor. A note in a subfolder uses the settings of its closest parent folder. The Bible notes folder is not listed: notes directly inside it are lists and keep their own per-list colours.",
             cls: "setting-item-description",
         });
 
@@ -1218,16 +1973,42 @@ class StepBibleLinkerSettingTab extends PluginSettingTab {
             const fs = this.plugin.settings.folderSettings[folder];
             const row = new Setting(containerEl)
                 .setName(folder)
-                .setDesc("Toggle: verses on a note's first line are its main passage. Swatch: this folder's bar colour.")
-                .addToggle(toggle => toggle
-                    .setValue(fs.mainPassage === true)
-                    .onChange(async (value) => {
-                        fs.mainPassage = value;
+                .setDesc("Reference and Source: where the note keeps them — first line, last line (above any footnotes), first footnote, or None for no passage (or no source) at all. A reference the folder does not name a place for is a crosslink, never the main passage. One line holds both when they share a place. Template: the note opened when adding one here. Swatch: this category's bar colour.")
+                .addDropdown(dd => {
+                    for (const p of PLACEMENTS) dd.addOption(p, PLACEMENT_LABELS[p]);
+                    dd.setValue(placementOf(fs.refPlacement, DEFAULT_REF_PLACEMENT));
+                    dd.onChange(async (value) => {
+                        fs.refPlacement = placementOf(value, DEFAULT_REF_PLACEMENT);
                         await this.plugin.saveSettings();
                         this.plugin.refreshNoteDots();
-                    }))
+                    });
+                })
+                .addDropdown(dd => {
+                    for (const p of PLACEMENTS) dd.addOption(p, PLACEMENT_LABELS[p]);
+                    dd.setValue(placementOf(fs.srcPlacement, DEFAULT_SRC_PLACEMENT));
+                    dd.onChange(async (value) => {
+                        fs.srcPlacement = placementOf(value, DEFAULT_SRC_PLACEMENT);
+                        await this.plugin.saveSettings();
+                        this.plugin.refreshNoteDots();
+                    });
+                })
+                .addText(text => {
+                    text
+                        .setPlaceholder("Template note")
+                        .setValue(fs.template || "")
+                        .onChange(async (value) => {
+                            fs.template = value.trim();
+                            await this.plugin.saveSettings();
+                        });
+                    text.inputEl.setAttribute("aria-label", "Template note");
+                    text.inputEl.title = "Template note for this folder. Leave empty for a blank note; the reference and source are written where the dropdowns put them.";
+                    new FileSuggest(this.app, text.inputEl, async (path) => {
+                        fs.template = path;
+                        await this.plugin.saveSettings();
+                    });
+                })
                 .addColorPicker(color => color
-                    .setValue(fs.colour || this.plugin.settings.noteLinesColour)
+                    .setValue(fs.colour || FALLBACK_BAR_COLOUR)
                     .onChange(async (value) => {
                         fs.colour = value;
                         await this.plugin.saveSettings();
@@ -1235,7 +2016,7 @@ class StepBibleLinkerSettingTab extends PluginSettingTab {
                     }))
                 .addExtraButton(btn => btn
                     .setIcon("trash")
-                    .setTooltip("Remove this folder from the list")
+                    .setTooltip("Remove folder from Bible reference scans")
                     .onClick(async () => {
                         this.plugin.removeFolderSetting(folder);
                         await this.plugin.saveSettings();
@@ -1243,24 +2024,38 @@ class StepBibleLinkerSettingTab extends PluginSettingTab {
                         this.display();
                     }));
             row.settingEl.style.paddingLeft = "24px";
+            row.settingEl.classList.add("step-folder-row");
 
-            const tpl = new Setting(containerEl)
-                .setName(`${folder} template`)
-                .setDesc("Note to open when adding a note in this folder. Leave empty for a blank note.")
-                .addText(text => {
-                    text
-                        .setPlaceholder("Templates/Bible note.md")
-                        .setValue(fs.template || "")
-                        .onChange(async (value) => {
-                            fs.template = value.trim();
-                            await this.plugin.saveSettings();
-                        });
-                    new FileSuggest(this.app, text.inputEl, async (path) => {
-                        fs.template = path;
-                        await this.plugin.saveSettings();
-                    });
-                });
-            tpl.settingEl.style.paddingLeft = "48px";
+            // The bin acts on one folder, but an icon alone does not say so.
+            // Label it in place, so the row reads "… colour  Remove folder
+            // from Bible reference scans  bin".
+            const binBtn = row.controlEl.querySelector("button.clickable-icon:last-of-type");
+            if (binBtn) {
+                binBtn.setAttribute("aria-label", "Remove folder from Bible reference scans");
+                const binLabel = document.createElement("span");
+                binLabel.classList.add("step-remove-folder-label");
+                binLabel.textContent = "Remove folder from Bible reference scans";
+                binLabel.style.cssText = "font-size:var(--font-ui-smaller);color:var(--text-muted);margin-left:8px;align-self:center;cursor:pointer;";
+                // The label does the same as the bin, so it cannot mislead by
+                // sitting next to a button it does not belong to.
+                binLabel.addEventListener("click", () => binBtn.click());
+                binBtn.parentElement.insertBefore(binLabel, binBtn);
+            }
+            // The two dropdowns look alike; name them so the row reads as
+            // "Reference … Source … Template … colour … delete".
+            const selects = row.controlEl.querySelectorAll("select");
+            ["Reference", "Source"].forEach((label, i) => {
+                const sel = selects[i];
+                if (!sel || !sel.parentElement) return;
+                sel.setAttribute("aria-label", label);
+                sel.title = label === "Reference"
+                    ? "Where a new note keeps its passage"
+                    : "Where a new note keeps its source";
+                const span = document.createElement("span");
+                span.textContent = label;
+                span.style.cssText = "font-size:var(--font-ui-smaller);color:var(--text-muted);margin:0 4px 0 8px;";
+                sel.parentElement.insertBefore(span, sel);
+            });
         }
 
         const addFolderRow = new Setting(containerEl)
@@ -1507,26 +2302,29 @@ class StepBibleSearchModal extends Modal {
     async _submitAdd(input) {
         if (this._isSubmitting) return;
         const raw = (input.value || "").trim();
-        if (!raw) { new Notice("Enter a reference to file."); return; }
         if (!this._dest) { new Notice("Choose where the note should go."); return; }
 
-        const re = this.plugin.buildInputRefRegex();
-        const canons = [];
-        for (const piece of raw.split(",")) {
-            const t = piece.trim();
-            if (!t) continue;
-            const m = t.match(re);
-            if (!m || m[0].trim() !== t) continue;
-            const u = this.plugin.inputRef_urlRef(t);
-            if (u) canons.push(u);
+        // An empty box makes an unanchored note — one with no reference of
+        // its own, which can still carry crosslinks. A list note cannot be
+        // unanchored, since a section is found by its reference or its title
+        // and this tab offers no title: addNote refuses it and says so.
+        // Several references may be typed — "gen 1.3 rev 4.8" — and all of
+        // them become the note's own passage, one after another.
+        let canons = [];
+        if (raw) {
+            const parsed = this.plugin.parseInputRefs(raw);
+            if (parsed.unreadable || !parsed.refs.length) {
+                new Notice("Not a valid Bible reference:" + " " + (parsed.unreadable || raw));
+                return;
+            }
+            canons = parsed.refs;
         }
-        if (!canons.length) { new Notice("Not a valid Bible reference."); return; }
 
         this._isSubmitting = true;
         const dest = this._dest;
         const track = {};
         try {
-            const path = await this.plugin.addNote(canons, dest, "", { track, ensureLink: true });
+            const path = await this.plugin.addNote(canons, dest, "", { track, ensureLink: true, allowUnanchored: true });
             if (!path) return;
             this._changesCommitted = true;
             this.close();
@@ -1645,7 +2443,9 @@ class StepBibleSearchModal extends Modal {
 
         const input = inputRow.createEl("input", {
             type: "text",
-            placeholder: isAdd ? "Reference to file (e.g. John 3.16)" : "Enter Reference (e.g. John 3.16)"
+            placeholder: isAdd
+                ? "Reference to file \u2014 one or more (e.g. Gen 1.3 Rev 4.8), or leave empty"
+                : "Enter Reference (e.g. John 3.16)"
         });
 
         input.style.flex = "1";
@@ -2238,6 +3038,10 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
         // reports in. Keyed by the webview element so each panel keeps its own
         // popover slots.
         this._barInterfaces = new Map();
+        // Open note editors, each with a function that re-reads the folder
+        // settings in place. A placement changed in the settings pane applies
+        // to every open note's bar and title bar at once.
+        this._noteBarRefreshers = new Set();
         // A popover hangs off one panel's rectangle. Leaving the tab or
         // reflowing the layout would orphan it, so both close every panel's.
         this.registerEvent(this.app.workspace.on("active-leaf-change", () => this.closeBarPopovers()));
@@ -2873,6 +3677,62 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
         return `([${this.canonToDisplayRef(canon)}](${this.urlRef_url(canon)}))`;
     }
 
+    // Every reference a typed field names, in the order it names them. A
+    // field may hold several, separated by a comma or by nothing but a space
+    // — "gen 1.3 rev 4.8" is two references — because that is how a writer
+    // naturally lists them. Each must read as a complete reference: an
+    // unrecognised chunk is reported rather than skipped, so a half-typed
+    // word is never mistaken for one.
+    // Returns { refs, unreadable } — `unreadable` is the chunk that stopped
+    // the parse, "" when everything read.
+    parseInputRefs(value) {
+        const text = String(value == null ? "" : value)
+            // A pasted markdown link is read by its text, not its target.
+            .replace(/\]\([^)]*\)/g, "]")
+            .replace(/[\[\]()]/g, " ")
+            .replace(/\s+/g, " ")
+            .trim();
+        if (!text) return { refs: [], unreadable: "" };
+        let re = null;
+        try { re = this.buildInputRefRegex(); } catch (e) { return { refs: [], unreadable: text }; }
+        // The same book/range pattern, driven by hand so each match must start
+        // exactly where the last one ended: no reference can be found inside
+        // another, and no text can be skipped.
+        const scan = new RegExp(re.source, "gi");
+        const refs = [];
+        const seen = new Set();
+        let pos = 0;
+        while (pos < text.length) {
+            const gap = text.slice(pos).match(/^[\s,;]+/);
+            if (gap) pos += gap[0].length;
+            if (pos >= text.length) break;
+            scan.lastIndex = pos;
+            const m = scan.exec(text);
+            if (!m || m.index !== pos) return { refs, unreadable: text.slice(pos) };
+            let u = null;
+            try { u = this.inputRef_urlRef(m[0]); } catch (e) { u = null; }
+            if (!u) return { refs, unreadable: m[0] };
+            if (!seen.has(u)) { seen.add(u); refs.push(u); }
+            pos = m.index + m[0].length;
+        }
+        return { refs, unreadable: "" };
+    }
+
+    // The references a typed editor field names, as the markdown links a note
+    // states them with. "" when the field is empty, and null when anything in
+    // it is not a reference — typing "Rom" must never wipe the note's passage.
+    refLinksArrayForField(value) {
+        if (!String(value == null ? "" : value).trim()) return [];
+        const parsed = this.parseInputRefs(value);
+        if (parsed.unreadable || !parsed.refs.length) return null;
+        return parsed.refs.map(r => this.refMarkdown(r));
+    }
+
+    refLinksForField(value) {
+        const links = this.refLinksArrayForField(value);
+        return links ? links.join(" ") : null;
+    }
+
     // "Untitled.md", "Untitled 1.md", … the same naming Obsidian uses when a
     // new note is created without a name.
     uniqueUntitledPath(folderPath) {
@@ -2909,16 +3769,28 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
             if (preset) sourceText = String(preset).trim();
         }
         // A section with no verse is legal: it needs a title to be a heading.
-        if (!list.length && !title && !sourceText) {
+        // A note with nothing at all is legal too when the caller said so — an
+        // unanchored note, written to hold nothing but its own words.
+        if (!list.length && !title && !sourceText && !opts.allowUnanchored) {
             new Notice("No reference selected.");
+            return null;
+        }
+        // A list note is a section of a file, and a section is found by its
+        // reference or by its title. With neither there is nothing to sort it
+        // by and nothing to recognise it by, so it is not made at all.
+        // A folder note is its own file and can stand on nothing but its text.
+        if (dest && dest.kind === "list" && !list.length && !title) {
+            new Notice("A list note needs a reference or a title.");
             return null;
         }
         const primary = list[0] || "";
         const links = list.map(r => this.refMarkdown(r));
         const firstLine = links.join(" ");
         // A list section is a level-1 heading: its reference(s), then its
-        // title, then "| source".
-        const heading = sectionHeadingLine(links, title, sourceText);
+        // title, then "| source". An unanchored section still needs a heading
+        // with a word in it, or nothing would find it as a section; the title
+        // field in the editor then renames it.
+        const headingTitle = title || (list.length ? "" : "Untitled");
         const canon = primary ? canonSpanOfRef(primary) : null;
 
         // Whatever the user typed in the editor, placed after the heading
@@ -2927,6 +3799,7 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
         const withBody = (head) => (typed ? head + "\n\n" + typed : head);
 
         if (dest && dest.kind === "list") {
+            const heading = sectionHeadingLine(links, headingTitle, sourceText);
             const folder = this.normaliseFolderPath(this.settings.noteTypesFolder);
             if (dest.file) {
                 const f = this.app.vault.getAbstractFileByPath(dest.file);
@@ -2952,15 +3825,24 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
 
         const folderPath = (dest && dest.path) || "";
         const fs = this.folderSettingsForDir(folderPath);
+        const refPlacement = placementOf(fs.refPlacement, DEFAULT_REF_PLACEMENT);
+        const srcPlacement = placementOf(fs.srcPlacement, DEFAULT_SRC_PLACEMENT);
         let content = "";
         if (fs.template) {
             const tf = this.app.vault.getAbstractFileByPath(fs.template);
             if (tf) { try { content = await this.app.vault.read(tf); } catch (e) { content = ""; } }
         }
-        if (fs.mainPassage) content = applyReferenceToFirstLine(content, firstLine);
+        content = applyNotePlacements(content, {
+            refPlacement,
+            srcPlacement,
+            refLines: links,
+            refValues: list.map(r => this.canonToDisplayRef(r)),
+            source: sourceText,
+        });
         // Editing a brand-new note: the reference has to be in the file, or
-        // there is no link to scroll to and nothing for a bar to point at.
-        if (opts.ensureLink && !content.includes(firstLine)) {
+        // there is no link to scroll to and nothing for a bar to point at. A
+        // folder set to None has no main passage, so nothing is forced in.
+        if (opts.ensureLink && refPlacement !== "none" && !content.includes(firstLine)) {
             content = (content.trim() ? content.replace(/\s+$/, "") + "\n\n" : "") + firstLine + "\n";
         }
         if (typed) content = content.replace(/\s+$/, "") + (content.trim() ? "\n\n" : "") + typed + "\n";
@@ -3071,6 +3953,22 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
     async deleteNoteFor(path, canon, title) {
         const f = this.app.vault.getAbstractFileByPath(path);
         if (!f) { new Notice("The note could not be found."); return false; }
+        // A note in a folder category IS the segment, so deleting the segment
+        // deletes the note. Emptying the file would leave a note with no bars
+        // and nothing to edit.
+        const fs = this.folderSettingsFor(path);
+        if (fs.folder && !fs.isList) {
+            try {
+                if (this.app.fileManager && this.app.fileManager.trashFile) await this.app.fileManager.trashFile(f);
+                else await this.app.vault.delete(f);
+            } catch (e) {
+                new Notice("Could not delete the note: " + (e && e.message ? e.message : e));
+                return false;
+            }
+            this.forgetNoteText(path);
+            this.refreshNoteDots();
+            return true;
+        }
         const text = await this.app.vault.read(f);
         // A section with no verse has no reference to be addressed by, so its
         // title is the address. Without it the delete fell through to the
@@ -3103,6 +4001,9 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
         if (headingLine != null) out[out.length - 1] = String(headingLine);
         // The blank lines the section already had on either side of its text
         // are put back exactly, so a list note's separators keep their width.
+        // A section that had no text yet gets one blank line, so the prose does
+        // not sit tight under its heading.
+        if (bodyLines.length && !parts.lead) out.push("");
         for (let i = 0; i < parts.lead; i++) out.push("");
         if (bodyLines.length) out.push(...bodyLines);
         for (let i = 0; i < parts.trail; i++) out.push("");
@@ -3164,8 +4065,23 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
             return;
         }
         // The heading's own title and source, to start the fields with.
-        const startTitle = section ? section.title : "";
-        const startSource = section ? section.source : "";
+        // A note with no section heading — a folder-category note built from a
+        // template, say — is titled by the note itself and states its source
+        // on its own line, so those are the starting values instead.
+        // A note in a folder category is one segment of that category, whether
+        // it is being written for the first time or edited afterwards. Its
+        // whole file is shown — passage and source lines included, tinted — so
+        // the two windows behave the same. Below a level-1 heading only a list
+        // note's own section is edited, never its neighbours.
+        const noteFolder = this.folderSettingsFor(path);
+        const isFolderNote = !!(noteFolder.folder && !noteFolder.isList);
+        const hasHeading = !isFolderNote && !!(section && SECTION_HEADING_RE.test(String(section.heading || "")));
+        const startTitle = hasHeading
+            ? section.title
+            : noteTitleOf(file, text);
+        const startSource = hasHeading
+            ? section.source
+            : folderSourceOf(text, noteFolder);
         // The links the heading carries, as markdown, ready to be rebuilt.
         const headingLinks = section && section.refs && section.refs.length
             ? section.refs.map(r => `([${r.refText}](${r.refRaw}))`)
@@ -3174,7 +4090,8 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
         // The real note stays exactly as it is until the note is saved; the
         // window edits a copy. A list note's link and neighbours are therefore
         // never at risk, and nothing re-scans mid-edit.
-        const draftPath = await this.createDraftFile(file, parts.body);
+        const draftBody = isFolderNote ? String(text == null ? "" : text) : parts.body;
+        const draftPath = await this.createDraftFile(file, draftBody);
         if (!draftPath) { new Notice("Could not open a draft for the note."); return; }
         const draftFile = this.app.vault.getAbstractFileByPath(draftPath);
 
@@ -3285,7 +4202,7 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
         // colour) and the same one the Add note tab paints its destination
         // dot with. Bars are drawn solid, so this is solid too.
         const barColour = this.folderSettingsFor(path).colour ||
-            (this.settings && this.settings.noteLinesColour) || "#17758f";
+            FALLBACK_BAR_COLOUR;
 
         const head = doc.createElement("div");
         // The passage sits on the note's own surface with no outline of its
@@ -3367,17 +4284,125 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
         titleInput.value = startTitle;
         titleInput.className = "step-note-field";
         titleInput.style.cssText = fieldStyle + "flex:2 1 0;";
-        const sourceInput = doc.createElement("input");
-        sourceInput.type = "text";
-        sourceInput.placeholder = "Source";
-        sourceInput.value = startSource;
-        sourceInput.className = "step-note-field";
-        sourceInput.style.cssText = fieldStyle + "flex:1 1 0;";
         bar.appendChild(titleInput);
-        bar.appendChild(sourceInput);
+        // A folder note's passage and source are the note's own lines, and the
+        // bar edits them too: typing here rewrites those lines in the note as
+        // you type, and editing the text updates these fields (the one with
+        // the caret is left alone, so neither side fights the other).
+        let refInput = null;
+        let sourceInput = null;
+        let refreshFields = null;
+        let syncFieldVisibility = null;
+        let barRefresher = null;
+        const fieldInput = (placeholder, flex) => {
+            const el = doc.createElement("input");
+            el.type = "text";
+            el.placeholder = placeholder;
+            el.className = "step-note-field";
+            el.style.cssText = fieldStyle + "flex:" + flex + ";";
+            bar.appendChild(el);
+            return el;
+        };
+        // The folder's settings are read afresh every time the fields are
+        // refreshed, so changing a placement in the settings pane takes effect
+        // in an open editor at once — the note itself is never touched, only
+        // the place its passage and source are read from.
+        const liveFolder = () => {
+            try {
+                const now = this.folderSettingsFor(path);
+                if (now && now.folder) return now;
+            } catch (e) { /* fall back on the settings the window opened with */ }
+            return noteFolder;
+        };
+        if (isFolderNote) {
+            // The bar's own words: the passage and source as the note reads.
+            // The full reference link, parentheses and all, is what the note
+            // holds; the field shows just what it says.
+            const displayRefs = (t) => folderMainRefs(t, liveFolder()).map(r => r.text).filter(Boolean).join(", ");
+            const displaySrc = (t) => folderSourceOf(t, liveFolder())
+                .replace(/^\[\[([^\]|]*)(?:\|[^\]]*)?\]\]$/, "$1")
+                .replace(/^\[([^\]]+)\]\([^)]*\)$/, "$1")
+                .trim();
+            // A field exists only when the folder keeps one: a folder set to
+            // None has no passage (or no source) at all, so the bar shows no
+            // box for it. Both boxes are built up front and hidden, so a
+            // setting changed while this window is open can bring one back in
+            // its place rather than appending it after the buttons.
+            refInput = fieldInput("Passage", "1 1 0");
+            refInput.style.maxWidth = "30%";
+            sourceInput = fieldInput("Source", "1 1 0");
+            sourceInput.style.maxWidth = "26%";
+            const syncFields = () => {
+                const f = liveFolder();
+                refInput.style.display = f.refPlacement === "none" ? "none" : "";
+                sourceInput.style.display = f.srcPlacement === "none" ? "none" : "";
+            };
+            syncFields();
+            syncFieldVisibility = syncFields;
+            refInput.value = displayRefs(String(text == null ? "" : text));
+            sourceInput.value = displaySrc(String(text == null ? "" : text));
+            const live = () => {
+                try { return (leaf.view && leaf.view.editor) || null; } catch (e) { return null; }
+            };
+            // Apply a rewrite to the editor's text, leaving the fields to the
+            // editor-change handler that follows it.
+            const rewrite = (fn) => {
+                const ed = live();
+                if (!ed) return;
+                const cur = ed.getValue();
+                let next = null;
+                try { next = fn(cur); } catch (e) { next = null; }
+                if (next == null || next === cur) return;
+                replaceEditorText(ed, next);
+            };
+            refreshFields = () => {
+                const ed = live();
+                const docText = ed ? ed.getValue() : String(text == null ? "" : text);
+                if (refInput && doc.activeElement !== refInput) refInput.value = displayRefs(docText);
+                if (sourceInput && doc.activeElement !== sourceInput) sourceInput.value = displaySrc(docText);
+            };
+            if (refInput) {
+                refInput.addEventListener("input", () => {
+                    const md = this.refLinksForField(refInput.value);
+                    // Nothing that reads as a reference: leave the note alone
+                    // while the writer is mid-word, and put the real value back
+                    // on blur.
+                    if (md == null || md === "") return;
+                    rewrite((cur) => setReferenceAtPlacement(cur, liveFolder().refPlacement, md));
+                });
+                refInput.addEventListener("blur", () => { if (refreshFields) refreshFields(); });
+                attachInputLinkSuggest(refInput, this.app, path);
+            }
+            if (sourceInput) {
+                sourceInput.addEventListener("input", () => {
+                    const value = String(sourceInput.value || "").trim();
+                    rewrite((cur) => setSourceAtPlacement(cur, liveFolder().srcPlacement, value));
+                });
+                sourceInput.addEventListener("blur", () => { if (refreshFields) refreshFields(); });
+                attachInputLinkSuggest(sourceInput, this.app, path);
+            }
+        } else {
+            // A list section's reference is its heading's, so this field is
+            // written into the heading when the note is saved. An ordinary
+            // note has no section heading to carry one, so it gets none.
+            if (hasHeading) {
+                refInput = fieldInput("Passage", "1 1 0");
+                refInput.style.maxWidth = "30%";
+                // The section's refs are {refText, refRaw}, the same shape
+                // every other reader uses. Reading `.text` here left the field
+                // blank, and a blank field became an empty heading on save.
+                refInput.value = (section && section.refs && section.refs.length
+                    ? section.refs.map(r => r.refText)
+                    : (canons || []).map(c => this.canonToDisplayRef(c))).filter(Boolean).join(", ");
+                attachInputLinkSuggest(refInput, this.app, path);
+            }
+            sourceInput = fieldInput("Source", "1 1 0");
+            sourceInput.style.maxWidth = "26%";
+            sourceInput.value = startSource;
+            attachInputLinkSuggest(sourceInput, this.app, path);
+        }
         // "[[" completes to a vault file here too.
         attachInputLinkSuggest(titleInput, this.app, path);
-        attachInputLinkSuggest(sourceInput, this.app, path);
 
         // Two symbols rather than words: discard and save.
         const iconBtnStyle = "flex:0 0 auto;display:flex;align-items:center;justify-content:center;" +
@@ -3441,6 +4466,59 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
         let finished = false;
         let closeWatch = null;
         let winFocusHandler = null;
+        let noteChangeRef = null;
+
+        // A folder note shows the whole file, passage and source lines
+        // included, and those two are tinted in place. They can be changed
+        // either way round: in the text, or in the bar's fields.
+        let decorateFolderFields = () => {};
+        if (isFolderNote) {
+            const tint = (hex, a) => {
+                const m = String(hex || "").trim().match(/^#?([0-9a-f]{6}|[0-9a-f]{3})$/i);
+                if (!m) return "rgba(128,128,128," + a + ")";
+                let h = m[1];
+                if (h.length === 3) h = h.split("").map((c) => c + c).join("");
+                const n = parseInt(h, 16);
+                return "rgba(" + ((n >> 16) & 255) + "," + ((n >> 8) & 255) + "," + (n & 255) + "," + a + ")";
+            };
+            const tintEl = doc.createElement("style");
+            tintEl.textContent =
+                ".step-note-ref-mark{background:" + tint(barColour, 0.16) + ";" +
+                "border-radius:2px;box-shadow:inset 0 -2px 0 " + tint(barColour, 0.55) + ";" +
+                "-webkit-box-decoration-break:clone;box-decoration-break:clone;}" +
+                ".step-note-src-mark{background:rgba(130,130,130,0.18);" +
+                "border-radius:2px;box-shadow:inset 0 -2px 0 rgba(130,130,130,0.45);" +
+                "-webkit-box-decoration-break:clone;box-decoration-break:clone;}";
+            doc.head.appendChild(tintEl);
+            // Re-applied after a mode switch, which builds a new editor.
+            decorateFolderFields = () => {
+                const live = (leaf.view && leaf.view.editor) || null;
+                if (!live) return;
+                highlightFolderFields(live, liveFolder);
+                if (syncFieldVisibility) syncFieldVisibility();
+                if (refreshFields) refreshFields();
+            };
+            decorateFolderFields();
+            setTimeout(decorateFolderFields, 60);
+            setTimeout(decorateFolderFields, 300);
+            // A settings change reaches this window at once: the fields re-read
+            // where the folder now keeps the passage and source, the tint is
+            // redrawn, and a box set to None disappears (or comes back).
+            barRefresher = () => {
+                if (finished) return;
+                if (syncFieldVisibility) syncFieldVisibility();
+                const live = (leaf.view && leaf.view.editor) || null;
+                if (live) redrawFolderFields(live);
+                if (refreshFields) refreshFields();
+            };
+            try { this.plugin._noteBarRefreshers.add(barRefresher); } catch (e) { barRefresher = null; }
+            try {
+                noteChangeRef = this.app.workspace.on("editor-change", () => {
+                    if (finished) return;
+                    if (refreshFields) refreshFields();
+                });
+            } catch (e) { noteChangeRef = null; }
+        }
 
         // The caret starts where the note starts, and the editor has the
         // keyboard, so typing can begin without a click.
@@ -3539,35 +4617,89 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
             tidyChrome();
             if (closeWatch) { clearInterval(closeWatch); closeWatch = null; }
             if (winFocusHandler) { try { popWin.removeEventListener("focus", winFocusHandler); } catch (e) {} winFocusHandler = null; }
+            if (noteChangeRef) { try { this.app.workspace.offref(noteChangeRef); } catch (e) {} noteChangeRef = null; }
+            if (barRefresher) { try { this._noteBarRefreshers.delete(barRefresher); } catch (e) {} barRefresher = null; }
             saveBtn.disabled = true;
             cancelBtn.disabled = true;
             try {
                 if (save) {
                     // Whatever is in the window is the note — even nothing.
                     const body = editor ? editor.getValue() : await this.app.vault.read(draftFile);
-                    // The heading carries the title and source, so it is rebuilt
-                    // from the fields on every save. A note with no heading
-                    // section keeps its own first line untouched.
-                    const newHeading = section
-                        ? sectionHeadingLine(headingLinks, titleInput.value, sourceInput.value)
+                    // A list note's reference field is the heading's reference:
+                    // what it says when the note is saved becomes the heading,
+                    // unless it holds nothing that reads as a reference — then
+                    // the heading keeps the reference it already had.
+                    let saveLinks = headingLinks;
+                    if (!isFolderNote && refInput) {
+                        // The field's references become the heading, in the order
+                        // they are written — several of them when several were
+                        // typed. An empty field leaves the section unanchored;
+                        // text that is not a reference leaves the heading as it
+                        // was, so a half-typed word cannot wipe it.
+                        const typedLinks = this.refLinksArrayForField(refInput.value);
+                        if (typedLinks) saveLinks = typedLinks;
+                    }
+                    // A heading carries the title and source, so it is rebuilt
+                    // from the fields on every save. A folder-category note
+                    // instead keeps its passage where the folder put it and
+                    // states its source there too — a template's "#bible" tag
+                    // must never be turned into a section heading.
+                    const newHeading = (section && hasHeading)
+                        ? sectionHeadingLine(saveLinks, titleInput.value, sourceInput ? sourceInput.value : "")
                         : null;
-                    await this.app.vault.modify(file, this.noteTextWithBody(parts, body, newHeading));
+                    // A folder-category note is saved exactly as the editor
+                    // shows it: the whole file, with the passage and source on
+                    // the lines it keeps them on. Nothing is rebuilt from the
+                    // bar, so the text is the note.
+                    let nextText;
+                    if (hasHeading) {
+                        nextText = this.noteTextWithBody(parts, body, newHeading);
+                    } else if (isFolderNote) {
+                        // The passage and source are in the text, tinted and
+                        // editable there, so the saved note is exactly what the
+                        // editor shows. Nothing is rebuilt from the bar.
+                        nextText = body;
+                    } else {
+                        const whole = this.noteTextWithBody(parts, body, null);
+                        nextText = setSourceAtPlacement(whole, noteFolder.srcPlacement, sourceInput ? sourceInput.value : startSource);
+                    }
+                    await this.app.vault.modify(file, nextText);
                     // The scan that follows must read this file, not the text
                     // it had before the note was added.
                     this.forgetNoteText(path);
+                    // A headingless note is titled by its file name or its
+                    // frontmatter, so a changed title field is a rename rather
+                    // than something that could be written into the text.
+                    if (!hasHeading) {
+                        const want = String(titleInput.value || "").replace(/[\\/:*?"<>|#^\[\]]/g, " ").replace(/\s+/g, " ").trim();
+                        if (want && want !== file.basename) {
+                            const dir = file.parent && file.parent.path !== "/" ? file.parent.path : "";
+                            const target = (dir ? dir + "/" : "") + want + ".md";
+                            if (!this.app.vault.getAbstractFileByPath(target)) {
+                                try {
+                                    await this.app.fileManager.renameFile(file, target);
+                                    this.forgetNoteText(file.path);
+                                } catch (e) {
+                                    new Notice("The note was saved, but could not be renamed.");
+                                }
+                            } else {
+                                new Notice("A note called \"" + want + "\" already exists; the title was not applied.");
+                            }
+                        }
+                    }
                     // Close the popout, or dock it on the saved note. Either
                     // way, take the draft away before the view can write it
                     // back.
                     await releaseLeaf(file);
                     await this.removeDraft(draftPath);
-                    new Notice((editing ? "Changes saved: " : "Note added: ") + path);
+                    new Notice((editing ? "Changes saved: " : "Note added: ") + file.path);
                 } else {
                     // Release the window first: the draft must not be read on
                     // the way out.
                     await releaseLeaf(file);
                     await this.removeDraft(draftPath);
                     await undoIt();
-                    new Notice("Note discarded.");
+                    new Notice(editing ? "Changes discarded." : "Note discarded.");
                 }
                 this.refreshNoteDots();
             } catch (e) {
@@ -3617,7 +4749,7 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
                 .then(() => releaseLeaf(file))
                 .then(() => this.removeDraft(draftPath))
                 .then(undoIt)
-                .then(() => { new Notice("Note discarded."); this.refreshNoteDots(); })
+                .then(() => { new Notice(editing ? "Changes discarded." : "Note discarded."); this.refreshNoteDots(); })
                 .catch(() => {});
         };
         try {
@@ -3637,6 +4769,10 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
                 // behind the user's back.
                 clearInterval(closeWatch);
                 closeWatch = null;
+                // The tab is going away or the note is being docked: the bar's
+                // listener has nothing left to label.
+                if (noteChangeRef) { try { this.app.workspace.offref(noteChangeRef); } catch (e) {} noteChangeRef = null; }
+                if (barRefresher) { try { this._noteBarRefreshers.delete(barRefresher); } catch (e) {} barRefresher = null; }
                 if (!leafIsDocked()) discard();
             }, 300);
         } catch (e) { /* the buttons still work */ }
@@ -3998,6 +5134,9 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
     // Re-scan the vault and re-inject bars into every open STEP webview.
     // Used after settings changes (e.g. type colours) so they apply immediately.
     refreshNoteDots() {
+        // The open editors re-read their settings first, and always — even
+        // when a scan is already running and this call cannot start another.
+        this.refreshNoteBars();
         if (this._noteDotsBusy) { this._noteDotsRefreshPending = true; return null; }
         this._noteDotsBusy = true;
         // Watchdog: executeJavaScript can hang while the page is navigating,
@@ -4030,6 +5169,15 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
                 this.scheduleNoteDotsRefresh();
             }
         });
+    }
+
+    // Tell every open note editor to re-read its folder settings. Cheap and
+    // idempotent: the fields are recomputed from the draft already in the
+    // editor, so calling it twice changes nothing.
+    refreshNoteBars() {
+        for (const fn of Array.from(this._noteBarRefreshers || [])) {
+            try { fn(); } catch (e) { console.error("STEP Plugin: note bar refresh failed:", e); }
+        }
     }
 
     // Rebuild now and wait for the result.
@@ -4094,7 +5242,17 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
             const toCanonical = (ref) => {
                 const parts = ref.split(".");
                 const lookup = parts[0].replace(/\s+/g, " ").trim().toLowerCase();
-                const full = bookMap[lookup];
+                let full = bookMap[lookup];
+                // A STEP reference writes a book without its space ("1Samuel")
+                // and a hand-typed one may keep it ("1 Samuel"). Neither form
+                // may fall through: without this every multi-word book was
+                // silently dropped.
+                if (!full) {
+                    const flat = lookup.replace(/\s+/g, "");
+                    for (const k of Object.keys(bookMap)) {
+                        if (k.replace(/\s+/g, "") === flat) { full = bookMap[k]; break; }
+                    }
+                }
                 if (!full) return null;
                 return [full.replace(/\s+/g, ""), parts[1], parts[2]].filter(x => x !== undefined).join(".");
             };
@@ -4111,122 +5269,225 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
                 const files = this.app.vault.getMarkdownFiles();
                 const linkRegex = /\[([^\]]+)\]\(([^)]*reference=([^)&]+)[^)]*)/g;
                 // Plain markdown links as well as the "([...])"-wrapped form STEP
-                // writes: notes outside the notes folder are hand-written, so they
+                // writes: notes in a folder category are hand-written, so they
                 // may use either.
-                // Popover content lives here for typed and ordinary notes alike: a
-                // plain note's entry shows the WHOLE file, scrolled to the first
-                // mention of the reference that drew the bar.
+                // Popover content lives here for folder-category notes and list
+                // sections alike.
                 const typedData = { colourOf: {}, contentOf: {}, outlineOf: {} };
-                const plainColour = (this.settings && this.settings.noteLinesColour) || "#17758f";
-                // A bar's colour comes from the folder the note lives in. With
-                // no folder settings this resolves to the plain note colour,
-                // so an unconfigured vault looks exactly as it did before.
 
-                for (const file of files) {
-                    // Files directly in the note-types folder are list notes,
-                    // not ordinary notes. Subfolders are ordinary notes.
-                    if (isDraftFilePath(file.path)) continue;
-                    if (isListNotePath(file.path, this.settings.noteTypesFolder)) continue;
-                    const text = await this.readNoteText(file);
-                    if (!text.includes("reference=")) continue;
-
-                    let refN = 0;
-                    // A reference repeated in the same note draws a single bar;
-                    // the popover's mention stepper covers the repeated instances.
-                    const seenRefs = new Set();
-                    for (const [, linkText, , refRaw] of text.matchAll(linkRegex)) {
-                        // One id per reference in the file, so every reference draws
-                        // its own bar instead of one bar stretching over all of them.
-                        // Path, not basename: two notes can share a name in
-                        // different folders and must not share bars.
-                        const id = "N:" + file.path + ":" + (refN++);
-                        const fileSettings = this.folderSettingsFor(file.path);
-                        const barColour = fileSettings.colour || plainColour;
-                        const decoded = decodeURIComponent(refRaw.trim());
-                        // Ranges are written either in full on both sides
-                        // (Numbers.22-Numbers.24) or abbreviated (Numbers.22-24).
-                        // The abbreviated right side inherits the book — and the
-                        // chapter when the left side names a verse — so a note on
-                        // Numbers 22-24 is not mistaken for a note on Numbers 22.
-                        let halves = decoded.split("-").map(s => s.trim());
-                        const left = halves[0] || "";
-                        let right = halves[1] || "";
-                        const leftParts = left.split(".");
-                        if (right && !right.includes(".")) {
-                            right = leftParts.length >= 3
+                // Resolve one link target to the canonical range its bar spans.
+                // Ranges are written either in full on both sides
+                // (Numbers.22-Numbers.24) or abbreviated (Numbers.22-24). The
+                // abbreviated right side inherits the book — and the chapter when
+                // the left side names a verse — so a note on Numbers 22-24 is not
+                // mistaken for a note on Numbers 22.
+                const resolveNoteRef = (rawRef) => {
+                    let decoded = String(rawRef || "").trim();
+                    try { decoded = decodeURIComponent(decoded); } catch (e) {}
+                    const halves = decoded.split("-").map(s => s.trim());
+                    const left = halves[0] || "";
+                    let right = halves[1] || "";
+                    const leftParts = left.split(".");
+                    let canonR = right ? toCanonical(right) : null;
+                    // A right side that does not name a book of its own is
+                    // abbreviated: "Numbers.22-24" (chapter) or
+                    // "Genesis.1.1-1.3" (chapter and verse). It inherits the
+                    // book, and the chapter when the left side names a verse.
+                    // Testing for a dot alone mistook "1.3" for a book name.
+                    if (right && !canonR) {
+                        // "Genesis.1.1-1.3" carries book and chapter already in
+                        // its right side; only a bare verse number needs the
+                        // chapter taken from the left side.
+                        const inherited = right.includes(".")
+                            ? [leftParts[0], right].join(".")
+                            : (leftParts.length >= 3
                                 ? [leftParts[0], leftParts[1], right].join(".")
-                                : [leftParts[0], right].join(".");
-                        }
-                        const canonL = toCanonical(left);
-                        const canonR = right ? toCanonical(right) : null;
-                        if (!canonL) continue;
-
-                        // Deduplicate on the resolved range, not the spelling,
-                        // so "Genesis.1.1" and "Genesis.1.1-1.1" share one bar.
-                        const refKey = canonL + (canonR ? "-" + canonR : "");
-                        if (seenRefs.has(refKey)) continue;
-                        seenRefs.add(refKey);
-
-                        const [bookL, chapL, verseL] = canonL.split(".");
-
-                        // The popover shows the whole file. No colourOf entry, so
-                        // every bar in a non-note-type file is a plain solid bar.
-                        typedData.contentOf[id] = {
-                            label: file.basename,
-                            // Title/label text without the wrapping brackets STEP
-                            // puts around its links: "Genesis 3", not "(Genesis 3)".
-                            refText: linkText.trim().replace(/^[\[(]+/, "").replace(/[\])]+$/, "").trim(),
-                            refRaw: left + (right ? "-" + right : ""),
-                            // The range this bar is actually drawn over. The
-                            // popover titles from it, so a stale link label can
-                            // never title a bar with a reference it isn't on.
-                            ownCanon: refKey,
-                            text: text,
-                            path: file.path,
-                            colour: barColour,
-                            // A plain note's bar opens the whole file, scrolled
-                            // to this reference. A list note's bar opens only
-                            // its own section, so this flag stays off there.
-                            wholeNote: true,
-                            mainPassage: !!fileSettings.mainPassage,
-                            searchRef: left + (right ? "-" + right : ""),
-                        };
-                        // The bar is drawn in the folder's colour.
-                        typedData.colourOf[id] = barColour;
-
-                        const maxV = (c) => BibleInformation.getMaxVerse(bookL, parseInt(c, 10)) || 0;
-                        const fill = (c, firstV, lastV) => {
-                            for (let v = firstV; v <= lastV; v++) {
+                                : [leftParts[0], right].join("."));
+                        const c2 = toCanonical(inherited);
+                        if (c2) { right = inherited; canonR = c2; }
+                    }
+                    const canonL = toCanonical(left);
+                    if (!canonL) return null;
+                    return {
+                        left, right, canonL, canonR,
+                        key: canonL + (canonR ? "-" + canonR : ""),
+                        raw: left + (right ? "-" + right : ""),
+                    };
+                };
+                // Draw one reference's verses into the map, exactly as its bar
+                // stretches over them.
+                const fillNoteRef = (r, id) => {
+                    const [bookL, chapL, verseL] = r.canonL.split(".");
+                    const canonR = r.canonR;
+                    const maxV = (c) => BibleInformation.getMaxVerse(bookL, parseInt(c, 10)) || 0;
+                    // Book-only reference (no chapter): one solid bar across the
+                    // whole book, exactly like any other reference.
+                    if (!chapL) {
+                        const lastChap = BibleInformation.getMaxChapter(bookL) || 0;
+                        for (let c = 1; c <= lastChap; c++) {
+                            for (let v = 1; v <= maxV(c); v++) {
                                 const key = `${bookL}.${c}.${v}`;
                                 (map[key] = map[key] || new Set()).add(id);
                             }
-                        };
-
-                        // Book-only reference (no chapter): one solid bar across
-                        // the whole book, exactly like any other reference.
-                        if (!chapL) {
-                            const lastChap = BibleInformation.getMaxChapter(bookL) || 0;
-                            for (let c = 1; c <= lastChap; c++) fill(c, 1, maxV(c));
-                            continue;
                         }
-
-                        const bookR = canonR ? canonR.split(".")[0] : bookL;
-                        const chapR = canonR ? canonR.split(".")[1] : chapL;
-                        const verseR = canonR ? (canonR.split(".")[2] || null) : null;
-
-                        if (bookL !== bookR) continue; // cross-book ranges unsupported for bars
-
-                        for (let c = parseInt(chapL, 10); c <= parseInt(chapR, 10); c++) {
-                            // No range (canonR null) means a single verse: end at verseL,
-                            // NOT the last verse of the chapter.
-                            const lastV = canonR
-                                ? ((c === parseInt(chapR, 10) && verseR) ? parseInt(verseR, 10) : maxV(c))
-                                : (verseL ? parseInt(verseL, 10) : maxV(c));
-                            const firstV = (c === parseInt(chapL, 10)) ? (parseInt(verseL || "1", 10)) : 1;
-                            fill(c, firstV, lastV);
+                        return;
+                    }
+                    const bookR = canonR ? canonR.split(".")[0] : bookL;
+                    const chapR = canonR ? canonR.split(".")[1] : chapL;
+                    const verseR = canonR ? (canonR.split(".")[2] || null) : null;
+                    if (bookL !== bookR) return; // cross-book ranges unsupported for bars
+                    for (let c = parseInt(chapL, 10); c <= parseInt(chapR, 10); c++) {
+                        // No range (canonR null) means a single verse: end at verseL,
+                        // NOT the last verse of the chapter.
+                        const lastV = canonR
+                            ? ((c === parseInt(chapR, 10) && verseR) ? parseInt(verseR, 10) : maxV(c))
+                            : (verseL ? parseInt(verseL, 10) : maxV(c));
+                        const firstV = (c === parseInt(chapL, 10)) ? (parseInt(verseL || "1", 10)) : 1;
+                        for (let v = firstV; v <= lastV; v++) {
+                            const key = `${bookL}.${c}.${v}`;
+                            (map[key] = map[key] || new Set()).add(id);
                         }
                     }
+                };
+                // Title/label text without the wrapping brackets STEP puts
+                // around its links: "Genesis 3", not "(Genesis 3)".
+                const labelOfRef = (linkText) => String(linkText || "")
+                    .trim().replace(/^[\[(]+/, "").replace(/[\])]+$/, "").trim();
+
+                for (const file of files) {
+                    // Files directly in the note-types folder are list notes
+                    // (handled in the typed pass below); skip them here.
+                    if (isDraftFilePath(file.path)) continue;
+                    if (isListNotePath(file.path, this.settings.noteTypesFolder)) continue;
+                    // Only folder categories are scanned. A note that is in
+                    // neither a list nor a configured folder draws no bars, so
+                    // it is skipped before its text is even read.
+                    const fileSettings = this.folderSettingsFor(file.path);
+                    if (!fileSettings.folder) continue;
+                    const text = await this.readNoteText(file);
+                    // A note with no reference link has no bar to draw.
+                    if (!text.includes("reference=")) continue;
+
+                    const barColour = fileSettings.colour || FALLBACK_BAR_COLOUR;
+
+                    // FOLDER CATEGORY: a note in a configured folder is one
+                    // segment of that category. The reference in the place the
+                    // folder chose is its main passage; every other reference
+                    // in the file is a crosslink to it — including in a note
+                    // with no main passage at all.
+                    if (fileSettings.folder) {
+                        const category = fileSettings.folder.split("/").pop() || fileSettings.folder;
+                        // The note is the segment, so its own title and stated
+                        // source are what the title bar shows — never the
+                        // reference, which the bar already carries. Both are
+                        // read from where the folder keeps them.
+                        const noteTitle = noteTitleOf(file, text);
+                        const noteSource = folderSourceOf(text, fileSettings);
+
+                        // The passage is the reference in the place the folder
+                        // puts it: the note's first line, last line of prose, or
+                        // first footnote.
+                        const mainRefs = [];
+                        const seenMain = new Set();
+                        for (const item of folderMainRefs(text, fileSettings)) {
+                            const rr = resolveNoteRef(item.raw);
+                            if (!rr || seenMain.has(rr.key)) continue;
+                            seenMain.add(rr.key);
+                            mainRefs.push({ rr, linkText: item.text });
+                        }
+                        // The note's own passage can be several references: each
+                        // draws a bar of its own, and every bar of the note
+                        // names all of them, comma delimited, in its title.
+                        const refList = mainRefs.map(m => m.rr.key);
+                        // Read once: every bar of the note shows the same text.
+                        const noteBody = folderNoteBodyForEdit(text, fileSettings);
+                        const mainIdOf = new Map();
+                        mainRefs.forEach(({ rr, linkText }, i) => {
+                            // One id per reference, so each main reference draws
+                            // its own bar and is titled with its own passage.
+                            const id = "N:" + file.path + ":main:" + rr.key + (i ? ":" + i : "");
+                            mainIdOf.set(rr.key, id);
+                            fillNoteRef(rr, id);
+                            typedData.colourOf[id] = barColour;
+                            typedData.contentOf[id] = {
+                                label: file.basename,
+                                // Every bar of one note belongs to one group: an
+                                // anchored note with several references is one
+                                // thing on the page, its bars widening and its
+                                // crosslinks filling together.
+                                group: "G:N:" + file.path,
+                                // The folder is the note's category, and reads as
+                                // its type in the popover and its list.
+                                type: category,
+                                title: noteTitle,
+                                source: noteSource,
+                                refText: labelOfRef(linkText),
+                                refRaw: rr.raw,
+                                refList: refList,
+                                // The segment's text as the writer sees it: the passage and
+                                // source lines belong to the fields, not the body.
+                                text: noteBody,
+                                path: file.path,
+                                colour: barColour,
+                                wholeNote: true,
+                                // A note's own bar never marks its own file.
+                                noMentions: true,
+                                ownCanon: rr.key,
+                                parentCanon: rr.key,
+                                folder: fileSettings.folder,
+                                noteSegment: true,
+                            };
+                        });
+
+                        // Every other reference is a crosslink, whether or not
+                        // there is a main passage.
+                        const parentId = mainRefs.length ? mainIdOf.get(mainRefs[0].rr.key) : null;
+                        const parentCanon = mainRefs.length ? mainRefs[0].rr.key : "";
+                        const seenCross = new Set();
+                        for (const [, linkText, , refRaw] of text.matchAll(linkRegex)) {
+                            const rr = resolveNoteRef(refRaw);
+                            if (!rr || seenMain.has(rr.key) || seenCross.has(rr.key)) continue;
+                            seenCross.add(rr.key);
+                            const id = "X:" + file.basename + ":" + (parentId || "-") + ":" + rr.key;
+                            fillNoteRef(rr, id);
+                            typedData.colourOf[id] = barColour;
+                            typedData.contentOf[id] = {
+                                label: file.basename,
+                                // A crosslink is attached to the note it was
+                                // written in, so it shares that note's group
+                                // (including a note with no main passage).
+                                group: "G:N:" + file.path,
+                                type: category,
+                                title: noteTitle,
+                                source: noteSource,
+                                refText: labelOfRef(linkText),
+                                refRaw: rr.raw,
+                                searchRef: rr.raw,
+                                crossRef: rr.key,
+                                // The note's own passage, so its title bar names
+                                // the note's references rather than this link's.
+                                refList: refList,
+                                // The segment's text as the writer sees it, scrolled to where
+                                // this reference is mentioned.
+                                text: noteBody,
+                                colour: barColour,
+                                wholeFile: true,
+                                path: file.path,
+                                parentId: parentId,
+                                parentCanon: parentCanon,
+                                parentTitle: noteTitle,
+                                // A crosslink to the note's own passage must
+                                // mark its mention in the body, not the first
+                                // line that states it.
+                                dropFirstMention: !!(parentCanon && rr.key === parentCanon),
+                                folder: fileSettings.folder,
+                                noteSegment: true,
+                            };
+                        }
+                        continue;
+                    }
                 }
+
                 const bookRefKeys = Object.keys(bookRefs);
 
                 // TYPED NOTES: files in the user's note-types folder, one type
@@ -4332,6 +5593,9 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
                             // reference — a section starting from 22:1 and 22:4
                             // showed "Numbers 22:1" on both bars.
                             const mainRefs = (e.refs && e.refs.length ? e.refs : [{ refRaw: e.refRaw, refText: e.refText }]);
+                            // Every reference the section's heading names, so
+                            // each of its bars is titled with all of them.
+                            const refList = mainRefs.map(r => canonRange(r.refRaw) || refPart(r.refRaw)).filter(Boolean);
                             mainRefs.forEach((r, ri) => {
                                 // Single-reference sections keep the plain id;
                                 // extra references get a suffix.
@@ -4344,6 +5608,9 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
                                 // crosslinks only.
                                 typedData.contentOf[refId] = {
                                     label: base,
+                                    // Every bar of one section is one group; the
+                                    // id is already the section's stable key.
+                                    group: id,
                                     // The list a note belongs to is its type;
                                     // title and source come from its heading.
                                     type: base,
@@ -4351,6 +5618,7 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
                                     source: e.source || "",
                                     refText: (r.refText || e.refText || ""),
                                     refRaw: r.refRaw,
+                                    refList: refList,
                                     text: e.content,
                                     colour: colour,
                                     noMentions: true,
@@ -4414,7 +5682,8 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
                             // crosslink's own spot in the body is marked.
                             const ownCanon = parentId && typedData.contentOf[parentId] ? typedData.contentOf[parentId].ownCanon : null;
                             const dropFirstMention = !!(ownCanon && canonRange(c.refRaw) === ownCanon);
-                            typedData.contentOf[id] = { label: base, refText: c.target.refText, refRaw: c.target.refRaw, searchRef: searchRef, crossRef: canonRange(c.refRaw) || rp || "", title: c.target.title || "", type: base, source: c.target.source || "", text: parentText, colour: colour, wholeFile: true, parentId: parentId, dropFirstMention: dropFirstMention, path: f.path, parentCanon: ownCanon || "", parentTitle: (parentId && typedData.contentOf[parentId] ? typedData.contentOf[parentId].title : "") || "" };
+                            const parentGroup = (parentId && typedData.contentOf[parentId] && typedData.contentOf[parentId].group) || ("G:X:" + id);
+                            typedData.contentOf[id] = { label: base, group: parentGroup, refText: c.target.refText, refRaw: c.target.refRaw, searchRef: searchRef, crossRef: canonRange(c.refRaw) || rp || "", title: c.target.title || "", type: base, source: c.target.source || "", text: parentText, colour: colour, wholeFile: true, parentId: parentId, dropFirstMention: dropFirstMention, path: f.path, parentCanon: ownCanon || "", parentTitle: (parentId && typedData.contentOf[parentId] ? typedData.contentOf[parentId].title : "") || "" };
                         });
                     }
                     if (coloursDirty) this.saveSettings();
@@ -4473,7 +5742,7 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
                 `window.__stepTypedData = ${JSON.stringify(this._noteDotsCache.typedData || { colourOf: {}, contentOf: {}, outlineOf: {} })};` +
                 `window.__stepNoteBounds = ${JSON.stringify(this._noteDotsCache.bounds || {})};` +
                 `window.__stepBookOrder = ${JSON.stringify(BibleInformation.getBookOrder())};` +
-                `window.__stepBarColour = ${JSON.stringify((this.settings && this.settings.noteLinesColour) || "#17758f")};`);
+                `window.__stepBarColour = ${JSON.stringify(FALLBACK_BAR_COLOUR)};`);
 
             // 4b. Hand the page its DOM layer. StepInterfaceDOM is authored as
             // a real class at the bottom of this file and shipped across the
@@ -4745,8 +6014,10 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
         if (!f || !f.children) return `No vault folder "${p}".`;
         this.settings.folderSettings[p] = {
             mainPassage: false,
-            colour: this.settings.noteLinesColour || "#17758f",
+            colour: FALLBACK_BAR_COLOUR,
             template: "",
+            refPlacement: DEFAULT_REF_PLACEMENT,
+            srcPlacement: DEFAULT_SRC_PLACEMENT,
         };
         return "";
     }
@@ -4761,7 +6032,7 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
     // The bar colour a destination would give a new note, so the Add tab can
     // show it beside the folder's name before anything is written.
     destColour(dest) {
-        const plainColour = this.settings.noteLinesColour || "#17758f";
+        const plainColour = FALLBACK_BAR_COLOUR;
         if (!dest) return plainColour;
         if (dest.kind === "list") {
             // A list keeps its own colour; a note that does not exist yet has
@@ -4776,8 +6047,14 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
     // already lives somewhere. Resolves the folder itself, not its parent.
     folderSettingsForDir(dirPath) {
         const dir = String(dirPath || "").replace(/^\/+|\/+$/g, "");
-        const plainColour = this.settings.noteLinesColour || "#17758f";
-        if (!dir) return { mainPassage: false, colour: plainColour, template: "" };
+        const plainColour = FALLBACK_BAR_COLOUR;
+        const plain = {
+            refPlacement: DEFAULT_REF_PLACEMENT,
+            srcPlacement: DEFAULT_SRC_PLACEMENT,
+            colour: plainColour,
+            template: "",
+        };
+        if (!dir) return Object.assign({ mainPassage: false }, plain);
         // Pretend a file sits directly inside it: the closest-parent walk then
         // starts at this folder instead of at its parent.
         const hit = this.closestFolderSetting(dir + "/_");
@@ -4786,6 +6063,8 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
             mainPassage: hit ? hit.mainPassage === true : false,
             colour: (hit && hit.colour) || plainColour,
             template: (hit && hit.template) || "",
+            refPlacement: placementOf(hit && hit.refPlacement, DEFAULT_REF_PLACEMENT),
+            srcPlacement: placementOf(hit && hit.srcPlacement, DEFAULT_SRC_PLACEMENT),
         };
     }
 
@@ -4810,7 +6089,7 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
     // falling back to the plain note colour.
     folderSettingsFor(filePath) {
         const path = String(filePath || "");
-        const plainColour = this.settings.noteLinesColour || "#17758f";
+        const plainColour = FALLBACK_BAR_COLOUR;
         if (isListNotePath(path, this.settings.noteTypesFolder)) {
             const base = path.split("/").pop().replace(/\.md$/i, "");
             return {
@@ -4819,6 +6098,8 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
                 mainPassage: true,
                 colour: (this.settings.typedColours || {})[base] || plainColour,
                 template: "",
+                refPlacement: DEFAULT_REF_PLACEMENT,
+                srcPlacement: DEFAULT_SRC_PLACEMENT,
             };
         }
         const hit = this.closestFolderSetting(path);
@@ -4828,6 +6109,8 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
             mainPassage: hit ? hit.mainPassage === true : false,
             colour: (hit && hit.colour) || plainColour,
             template: (hit && hit.template) || "",
+            refPlacement: placementOf(hit && hit.refPlacement, DEFAULT_REF_PLACEMENT),
+            srcPlacement: placementOf(hit && hit.srcPlacement, DEFAULT_SRC_PLACEMENT),
         };
     }
 
@@ -5939,6 +7222,24 @@ class StepInterfaceDOM {
                 // clear it.
                 ".step-note-bar[data-parent-lit='1'] { opacity: 1; width: 6px; }",
                 ".step-note-bar[data-parent-lit='1'][data-cross='1'] { width: 7px; }",
+                // A note or segment with several anchored references is one
+                // thing: widening any of its bars widens them all.
+                ".step-note-bar[data-group-lit='1'] { opacity: 1; width: 6px; }",
+                ".step-note-bar[data-group-lit='1'][data-cross='1'] { width: 7px; }",
+                // The crosslinks written in the note that bar belongs to, so
+                // the reader can see which links are attached to it. The
+                // hollow outline stays: the fill sits inside it. The fill
+                // colour is chosen against the surface the bar is drawn on
+                // (--step-fill, set per bar on light-up), so a dark passage
+                // gets an almost-white fill and a light one a dark fill.
+                ".step-note-bar[data-cross='1'][data-fill='1'] {",
+                "  background: var(--step-fill, rgba(130,130,130,0.35)) !important;",
+                "  opacity: 1;",
+                "}",
+                // A lane widened because a sibling reference of the lit note
+                // lives in it. Kept off data-lane-hover, which the pointer's
+                // own mousemove pass clears for every other lane.
+                ".step-note-overflow[data-group-lane='1'] { width: 6px; opacity: 1; }",
                 // The overflow lane: one thin grey bar standing
                 // for every note that runs past this page.
                 // The lane widens and shrinks on exactly the same
@@ -6203,10 +7504,24 @@ class StepInterfaceDOM {
         // one passage, and they are one note to the reader, stepped through by
         // clicking. Bars from different notes stay side by side — the slot
         // assignment below already puts identical ranges in separate lanes.
+        // The note an id belongs to: the file for an ordinary note, the list
+        // for a typed section, the list AND the section for a crosslink.
+        // Taking the first two id segments made every ordinary note "N" and
+        // every crosslink "X", so notes on the same verses from different
+        // files collapsed into one bar and hovering it showed a different
+        // note with the same reference.
         const sourceOf = (id) => {
-            const a = id.indexOf(":");
-            const b = a < 0 ? -1 : id.indexOf(":", a + 1);
-            return b < 0 ? id : id.slice(0, b);
+            const s = String(id || "");
+            const parts = s.split(":");
+            if (parts[0] === "N") return "N:" + (parts.slice(1, -1).join(":") || "");
+            if (parts[0] === "T") return "T:" + (parts[1] || "");
+            // A crosslink id embeds its parent section id, which has colons of
+            // its own, so it cannot be split reliably: treat each crosslink as
+            // its own note and let them sit side by side.
+            if (parts[0] === "X") return s;
+            const a = s.indexOf(":");
+            const b = a < 0 ? -1 : s.indexOf(":", a + 1);
+            return b < 0 ? s : s.slice(0, b);
         };
         const stackOf = {};
         const stackedAway = new Set();
@@ -6324,7 +7639,15 @@ class StepInterfaceDOM {
                 // Metadata for the plugin-side hover popover: the
                 // verse range and whether this is a typed/crosslink bar.
                 bar.dataset.ref = refStr;
+                // The note file this bar belongs to. Two notes can be on the
+                // same passage, so the passage alone does not say which one a
+                // bar is: the host needs the file to resolve it without
+                // falling back to "some note over these verses".
+                bar.dataset.path = (tinfo && tinfo.path) || "";
                 if (tinfo) bar.dataset.typed = "1";
+                // Which note or segment this bar belongs to. Bars in one group
+                // widen together, and a group's crosslinks fill together.
+                if (tinfo && tinfo.group) bar.dataset.group = tinfo.group;
                 if (stackOf[item.nb] && stackOf[item.nb].length > 1) {
                     // Several sections of one note on one passage: one bar,
                     // clicking steps through them.
@@ -6669,6 +7992,12 @@ class StepInterfaceDOM {
             document.querySelectorAll(".step-note-bar.step-bar-expand").forEach(el => {
                 el.classList.remove("step-bar-expand");
             });
+            // Group widening and fills are cleared here too, or a bar left
+            // wide or filled by a hover would stay that way after the pointer
+            // moved on: an empty `list` returns early below, before any sync.
+            document.querySelectorAll(".step-note-bar[data-group-lit='1']").forEach(el => el.removeAttribute("data-group-lit"));
+            document.querySelectorAll(".step-note-bar[data-fill='1']").forEach(el => el.removeAttribute("data-fill"));
+            document.querySelectorAll(".step-note-overflow[data-group-lane='1']").forEach(el => el.removeAttribute("data-group-lane"));
             window.__stepHl = null;
         };
         clear();
@@ -6729,7 +8058,148 @@ class StepInterfaceDOM {
             }
             for (const el of els) allEls.push(el);
         });
+        // One note, one thing: widen every bar of each lit note's group and
+        // fill the crosslinks written in it.
+        this._syncGroups(list);
         window.__stepHl = { els: allEls, bars: [], page: "" };
+    }
+
+    // The fill for a hollow crosslink bar, chosen against the surface the bar is
+    // actually drawn on. A dark passage background takes an almost-white fill; a
+    // light one takes a dark fill. The bar's own container is usually transparent
+    // (a pane sitting above the theme's paper), so the walk climbs to the first
+    // painted ancestor and composites the layers it passes, alpha and all.
+    _surfaceFill(el) {
+        const lin = (c) => {
+            c = c / 255;
+            return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+        };
+        const parse = (s) => {
+            const m = String(s || "").match(/rgba?\(([^)]+)\)/);
+            if (!m) return null;
+            const p = m[1].split(/[\s,\/]+/).filter(Boolean).map(Number);
+            if (p.length < 3 || p.slice(0, 3).some(n => !isFinite(n))) return null;
+            const a = p.length > 3 && isFinite(p[3]) ? p[3] : 1;
+            return { r: p[0], g: p[1], b: p[2], a: Math.max(0, Math.min(1, a)) };
+        };
+        // A translucent layer `t` laid over `b`.
+        const over = (t, b) => {
+            const a = t.a + b.a * (1 - t.a);
+            if (a <= 0) return { r: 0, g: 0, b: 0, a: 0 };
+            return {
+                r: (t.r * t.a + b.r * b.a * (1 - t.a)) / a,
+                g: (t.g * t.a + b.g * b.a * (1 - t.a)) / a,
+                b: (t.b * t.a + b.b * b.a * (1 - t.a)) / a,
+                a: a,
+            };
+        };
+        let acc = { r: 0, g: 0, b: 0, a: 0 };
+        for (let n = el; n && n.nodeType === 1; n = n.parentElement) {
+            const c = parse(getComputedStyle(n).backgroundColor);
+            if (!c || c.a === 0) continue;
+            acc = over(c, acc);
+            if (acc.a >= 0.999) break;
+        }
+        // Whatever alpha is left still sits on the theme's paper. Obsidian marks
+        // it on the body; anything else is treated as light.
+        if (acc.a < 0.999) {
+            const dark = !!(document.body && document.body.classList.contains("theme-dark"));
+            const paper = dark ? { r: 30, g: 30, b: 30, a: 1 } : { r: 255, g: 255, b: 255, a: 1 };
+            acc = over(acc, paper);
+        }
+        const L = 0.2126 * lin(acc.r) + 0.7152 * lin(acc.g) + 0.0722 * lin(acc.b);
+        return L < 0.45 ? "rgba(250,250,250,0.92)" : "rgba(25,25,25,0.55)";
+    }
+    // The surface cannot change under a bar between two frames, but a theme switch
+    // changes every bar at once. Half a second keeps the walk off the hover path
+    // without leaving a stale fill on screen after a light/dark toggle.
+    _surfaceFillCached(el) {
+        try {
+            const now = Date.now();
+            // Per instance: a survivor of a remount must not inherit measurements
+            // taken against a container that has since been rebuilt.
+            const cache = this.__fillCache || (this.__fillCache = new WeakMap());
+            const hit = cache.get(el);
+            if (hit && now - hit.t < 500) return hit.v;
+            const v = this._surfaceFill(el);
+            cache.set(el, { t: now, v: v });
+            return v;
+        } catch (e) {
+            return "rgba(130,130,130,0.35)";
+        }
+    }
+
+    // Bars of one note or segment move together. A note with several anchored
+    // references draws several bars, and hovering any of them — or a crosslink
+    // written in that note — should read as one note: all of its bars widen,
+    // and every crosslink it contains takes a light grey fill so the reader
+    // can see which links are attached to it.
+    //
+    // The group is recorded on each bar's record by the plugin (the same one
+    // the title bar reads), so this pass never guesses what belongs where.
+    _syncGroups(list) {
+        const td = window.__stepTypedData || {};
+        const contentOf = td.contentOf || {};
+        const groupOf = (id) => {
+            const c = id && contentOf[id];
+            return (c && c.group) || "";
+        };
+        const entries = [];
+        (list || []).forEach(e => {
+            if (!e || !e.id) return;
+            const g = groupOf(e.id);
+            if (!g) return;
+            entries.push({ g: g, page: e.page || "", cross: String(e.id).indexOf("X:") === 0 });
+        });
+        // Clear first, so this pass is idempotent and a bar can never keep a
+        // widening or a fill that the current light no longer justifies.
+        document.querySelectorAll(".step-note-bar[data-group-lit='1']").forEach(el => el.removeAttribute("data-group-lit"));
+        document.querySelectorAll(".step-note-bar[data-fill='1']").forEach(el => el.removeAttribute("data-fill"));
+        document.querySelectorAll(".step-note-overflow[data-group-lane='1']").forEach(el => el.removeAttribute("data-group-lane"));
+        if (!entries.length) return;
+        // An entry with no page applies to every panel (the popover's own
+        // record can name none); otherwise only its own.
+        const activeFor = (g, page) => entries.some(e => e.g === g && (!e.page || !page || e.page === page));
+
+        document.querySelectorAll(".step-note-bar").forEach(b => {
+            const g = b.dataset.group || "";
+            if (!g) return;
+            const page = b.__page || "";
+            const on = activeFor(g, page);
+            const isCross = b.dataset.cross === "1";
+            // Anchor bars of the group widen. A crosslink is widened by its
+            // own hold/parent rules, not by this one.
+            if (on && !isCross) b.setAttribute("data-group-lit", "1");
+            // Crosslinks in the group take the fill — including the hovered
+            // one, so hovering a crosslink shows its siblings as well. The
+            // fill is read off the surface this bar sits on, at the moment
+            // it lights, so it is right in either theme.
+            if (on && isCross) {
+                b.setAttribute("data-fill", "1");
+                b.style.setProperty("--step-fill", this._surfaceFillCached(b.parentElement || b));
+            }
+        });
+
+        // A note whose other reference is off this page lives in the grey
+        // lane. Lighting its bar here still means "this note", so that lane
+        // widens with it — but only for an anchor. A crosslink is mentioned in
+        // a note, not part of its passage, and must never widen a lane just
+        // because its parent reference is in there.
+        const panels = Array.isArray(window.__stepPanels) ? window.__stepPanels : [];
+        panels.forEach(pn => {
+            const page = pn.page || "";
+            const ids = Array.isArray(pn.list) ? pn.list : [];
+            const lane = pn.cont
+                ? pn.cont.querySelector('.step-note-bar[data-note="__STEPOVF__"]')
+                : null;
+            if (!lane) return;
+            const need = entries.some(e => {
+                if (e.cross) return false;
+                if (e.page && page && e.page !== page) return false;
+                return ids.some(id => groupOf(id) === e.g && String(id).indexOf("X:") !== 0);
+            });
+            if (need) lane.setAttribute("data-group-lane", "1");
+        });
     }
 
     inLane(id, page) {
@@ -6862,6 +8332,7 @@ class StepInterfaceDOM {
         return {
             id: b.dataset.note || "",
             ref: b.dataset.ref || "",
+            path: b.dataset.path || "",
             typed: b.dataset.typed === "1",
             // Several sections of one note sharing these verses: the host
             // steps through them on click instead of opening a second bar.
@@ -7428,7 +8899,11 @@ class StepInterfaceObsidian {
             if (!hit || !Array.isArray(hit.stack) || hit.stack.length < 2) return hit;
             const key = hit.stack.join("|");
             this._stackIdx = this._stackIdx || {};
-            const i = this._stackIdx[key] || 0;
+            let i = this._stackIdx[key] || 0;
+            // A remembered position can outlive the section it named (a section
+            // deleted, the list rewritten). Falling off the end would step to
+            // nothing, so start again from the first.
+            if (!Number.isInteger(i) || i < 0 || i >= hit.stack.length) i = 0;
             return Object.assign({}, hit, {
                 id: hit.stack[i] || hit.id,
                 stackPos: i,
@@ -8167,9 +9642,14 @@ class StepInterfaceObsidian {
                     // points at, and says what it is. Hovered or pinned it
                     // becomes the note's own title bar, titled by the section
                     // the link was written in.
+                    // A segment with several references names them all, in the
+                    // order its heading (or its passage line) writes them.
+                    const rowList = Array.isArray(info.refList)
+                        ? info.refList.map(showRefSafe).filter(Boolean).join(", ")
+                        : "";
                     const rowRef = chip
                         ? [showRefSafe(info.crossRef) || showRefSafe(info.refRaw) || info.refText || "", "(crosslink)"].filter(v => v && String(v).trim()).join(" ")
-                        : showRefSafe(info.parentCanon) || showRefSafe(info.ownCanon) || showRefSafe(info.crossRef) || showRefSafe(info.refRaw) || info.refText || "";
+                        : rowList || showRefSafe(info.parentCanon) || showRefSafe(info.ownCanon) || showRefSafe(info.crossRef) || showRefSafe(info.refRaw) || info.refText || "";
                     const rowTop = [rowRef, chip ? "" : info.title].filter(v => v && String(v).trim()).join(" - ");
                     nameEl.setText(rowTop || info.label || "");
                     nameEl.style.fontWeight = "700";
@@ -8226,45 +9706,69 @@ class StepInterfaceObsidian {
             const contentOf = (td && td.contentOf) || {};
             const direct = contentOf[hit && hit.id] || null;
             const want = canonBoundsOfBarRef(hit && hit.ref);
-            if (!want) return direct;
-            const matches = (info) => {
+            // The file the bar says it belongs to. A bar drawn from a scan that
+            // has since been replaced can name an id the cache no longer holds;
+            // the file plus the passage still identifies the section, and
+            // unlike the passage alone it can never select a different note
+            // that merely covers the same verses.
+            const barPath = String((hit && hit.path) || "");
+            const sameFile = (info) => {
+                if (!info) return false;
+                if (!barPath) return true;
+                // No path on the record (older cache): let the passage decide.
+                return !info.path || info.path === barPath;
+            };
+            const covers = (info) => {
                 if (!info || !info.ownCanon) return false;
+                const b = canonBounds(info.ownCanon);
+                return !!b && !!want && b.start <= want.end && b.end >= want.start;
+            };
+            const exact = (info) => {
+                if (!info || !info.ownCanon || !want) return false;
                 const b = canonBounds(info.ownCanon);
                 return !!b && b.start === want.start && b.end === want.end;
             };
-            if (matches(direct)) return direct;
-            // A chapter reference's own bounds start at verse 0, so they never
-            // equal a bar's "-.1" start even though the bar is that section's.
-            // Any overlap means the record really is this bar's section; only
-            // a record that misses it entirely — a stale id — may be replaced.
-            if (direct && direct.ownCanon) {
-                const db = canonBounds(direct.ownCanon);
-                if (db && db.start <= want.end && db.end >= want.start) return direct;
+            if (!want) return direct;
+            // A crosslink bar is its own record: it is drawn over the passage
+            // the link points at, which is generally covered by the section the
+            // link sits in. Resolving by file and passage would hand back that
+            // section instead of the link.
+            if (String((hit && hit.id) || "").indexOf("X:") === 0) return direct;
+            // The bar's own record, when it is the section the bar is drawn
+            // over. An exact range match is the strongest claim; a section that
+            // merely covers the bar (a chapter bar on a whole chapter) is still
+            // its own.
+            if (direct && exact(direct) && sameFile(direct)) return direct;
+            if (direct && covers(direct) && sameFile(direct)) return direct;
+            // The id is stale. Resolve within the bar's own file first: the
+            // section there that starts at the bar's passage, then one that
+            // covers it, then the only section that could be meant.
+            if (barPath) {
+                const mine = Object.keys(contentOf)
+                    .map(k => contentOf[k])
+                    .filter(info => info && info.path === barPath && info.ownCanon);
+                const hitExact = mine.filter(exact);
+                if (hitExact.length === 1) return hitExact[0];
+                if (hitExact.length > 1 && direct) return direct;
+                const hitCovers = mine.filter(covers);
+                if (hitCovers.length === 1) return hitCovers[0];
             }
+            // Still nothing: use the id's own note prefix, which is the list a
+            // typed section belongs to.
             const id = String((hit && hit.id) || "");
             if (id.indexOf("X:") === 0) return direct;  // crosslink: no own ref
-            // The source prefix is "T:<note>:", the fixed part of a typed id.
             const a = id.indexOf(":");
             const b = a < 0 ? -1 : id.indexOf(":", a + 1);
             if (b < 0) return direct;
             const prefix = id.slice(0, b + 1);
             for (const other of Object.keys(contentOf)) {
                 if (other.indexOf(prefix) !== 0) continue;
-                if (matches(contentOf[other])) return contentOf[other];
-            }
-            // Last resort: the id no longer names a note the cache knows (a
-            // renamed or moved file, or a bar drawn from a scan the cache has
-            // since replaced). The bar still says exactly which passage it is,
-            // so any record drawn over that same passage is right.
-            for (const other of Object.keys(contentOf)) {
-                if (other.indexOf("X:") === 0) continue;
                 const info = contentOf[other];
-                if (!info || !info.ownCanon) continue;
-                const b = canonBounds(info.ownCanon);
-                if (b && b.start === want.start && b.end === want.end) return info;
+                if (exact(info) && sameFile(info)) return info;
+                if (covers(info) && sameFile(info)) return info;
             }
             if (!direct && (typeof console !== "undefined")) {
-                console.warn("STEP Plugin: no note record for bar", hit && hit.id, hit && hit.ref);
+                console.warn("STEP Plugin: no note record for bar", hit && hit.id, hit && hit.ref, "path", barPath);
             }
             return direct;
         };
@@ -8326,6 +9830,13 @@ class StepInterfaceObsidian {
                 const recovered = await this._recoverNoteInfo(hit);
                 if (!recovered) { this._syncBarHold(); return; }
                 info = recovered;
+            }
+            // Two notes can sit on the same passage, so a popover showing the
+            // wrong one is easy to mistake for a styling fault. Name it when
+            // the record chosen is not from the file the bar was drawn for.
+            if (hit && hit.path && info && info.path && info.path !== hit.path) {
+                console.warn("STEP Plugin: bar resolved to another note",
+                    { bar: hit.id, barPath: hit.path, shown: info.path, ref: hit.ref });
             }
             const base = hit.id.split(":")[1];
             const isCrosslink = String(hit.id).indexOf("X:") === 0;
@@ -8513,7 +10024,20 @@ class StepInterfaceObsidian {
             // A crosslink opens the section it was written in, so its title
             // bar carries that section's reference — the same reference an
             // ordinary bar on that section shows — not the linked verse.
-            const refLabelText = showRef(info.parentCanon) || showRef(info.ownCanon) || showRef(info.crossRef) || showRef(info.refRaw) || info.refText || "";
+            // A note or segment whose passage is several references names all
+            // of them, one after another, comma delimited. A bar of such a note
+            // still sits at its own reference; this line is the note's.
+            const refListText = Array.isArray(info.refList)
+                ? info.refList.map(showRef).filter(Boolean).join(", ")
+                : "";
+            // A note or segment with no anchor reference is titled by its title
+            // alone. Falling back on the crosslink's own verse labelled a
+            // note's header with a link it merely mentions — the one place a
+            // crosslink was named where none is named anywhere else.
+            const hasTitle = !!(info.title && String(info.title).trim());
+            const anchorText = refListText || showRef(info.parentCanon) || showRef(info.ownCanon);
+            const refLabelText = anchorText || (hasTitle ? ""
+                : (showRef(info.crossRef) || showRef(info.refRaw) || info.refText || ""));
             // Top: "Reference - Title". Bottom: "Type (Source)".
             const topParts = [refLabelText, info.title].filter(v => v && String(v).trim());
             const topText = topParts.join(" - ");

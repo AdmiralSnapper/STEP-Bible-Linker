@@ -8,7 +8,6 @@
   "localVersions": [
     "ESV"
   ],
-  "noteLinesColour": "#226b37",
   "typedColours": {
     "Sermons": "#ac4906",
     "Day of the LORD": "#d0cb3e"
@@ -17,9 +16,24 @@
     "Day of the LORD": ""
   },
   "noteTypesFolder": "Second Brain/Bible",
-  "folderSettings": {},
+  "folderSettings": {
+    "Second Brain/Atoms": {
+      "mainPassage": false,
+      "colour": "#226b37",
+      "template": "",
+      "srcPlacement": "footnote"
+    },
+    "Second Brain/Bible/Test Folder": {
+      "mainPassage": false,
+      "colour": "#17758f",
+      "template": "",
+      "refPlacement": "bottom",
+      "srcPlacement": "none"
+    }
+  },
   "popoutVisiblePassages": true,
   "alwaysOpenNewStepTab": false,
+  "noteLinesColour": "#226b37",
   "autoSyncOnNavigation": false,
   "autoCloseSearchPanel": false,
   "crosslinkColour": "#3d8fe6",

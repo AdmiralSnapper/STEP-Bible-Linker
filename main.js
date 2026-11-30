@@ -27,11 +27,24 @@ const DEFAULT_SETTINGS = {
     // with this source in their heading, unless the editor changes it.
     // Keyed by the list file's basename, like typedColours.
     listDefaultSources: {},
+    // Where a list's note editor opens: "popout" (its own window) or "tab"
+    // (an ordinary tab in the main window). Keyed by the list file's
+    // basename, like typedColours. A list with no entry opens a popout.
+    noteOpenModes: {},
+    // Whether a list's editor shows the passage's verses above the note.
+    // Keyed by basename; an absent entry means shown. Turned off, the editor
+    // is just its bar and the note: nothing about the note changes.
+    listShowPassage: {},
+    // Where the caret starts when a list's note editor opens: "title",
+    // "ref", "source" or "text". Keyed by basename; absent means the title.
+    listCaretTargets: {},
     noteTypesFolder: "",
     // Per-folder settings for ordinary notes, keyed by vault folder path.
     // A note takes the settings of its closest configured ancestor folder.
-    // Each entry: { colour, template, refPlacement, srcPlacement } — where
-    // notes in the folder keep their passage and their source.
+    // Each entry: { colour, template, refPlacement, srcPlacement, openMode,
+    // showPassage, caretTarget } — where notes in the folder keep their
+    // passage and their source, where their editor opens ("popout" or
+    // "tab"), whether it shows the passage, and where its caret starts.
     folderSettings: {},
     // Skip the text popout when the verses are already on the STEP page.
     popoutVisiblePassages: true,
@@ -949,6 +962,32 @@ const PLACEMENT_LABELS = { top: "First line", bottom: "Last line", footnote: "Fi
 const DEFAULT_REF_PLACEMENT = "top";
 const DEFAULT_SRC_PLACEMENT = "bottom";
 
+// Where a note's editor opens: its own popout window, or a tab in the main
+// window. Every list and every folder category chooses for itself.
+const OPEN_MODES = ["popout", "tab"];
+const OPEN_MODE_LABELS = { popout: "Popout window", tab: "New tab" };
+const DEFAULT_OPEN_MODE = "popout";
+
+function openModeOf(value) {
+    const v = String(value == null ? "" : value).trim().toLowerCase();
+    return OPEN_MODES.indexOf(v) >= 0 ? v : DEFAULT_OPEN_MODE;
+}
+
+// Where the caret starts in a note editor, in the order Tab walks the form.
+const CARET_TARGETS = ["title", "ref", "source", "text"];
+const CARET_LABELS = {
+    title: "Title box",
+    ref: "Reference",
+    source: "Source",
+    text: "Text",
+};
+const DEFAULT_CARET_TARGET = "title";
+
+function caretTargetOf(value) {
+    const v = String(value == null ? "" : value).trim().toLowerCase();
+    return CARET_TARGETS.indexOf(v) >= 0 ? v : DEFAULT_CARET_TARGET;
+}
+
 function placementOf(value, fallback) {
     const v = String(value == null ? "" : value).trim().toLowerCase();
     return PLACEMENTS.indexOf(v) >= 0 ? v : fallback;
@@ -1730,45 +1769,100 @@ class StepBibleLinkerSettingTab extends PluginSettingTab {
         this.plugin.settings.localVersions = newGlobal.filter(v => currentLocal.includes(v));
     }
 
+    // A row's settings sit behind a gear on the row itself, so a page of many
+    // lists and folders stays a scannable column of names instead of a wall of
+    // controls. Clicking the gear unfolds a panel underneath the row; clicking
+    // it again folds it away. What the row *is* — its colour — stays on the
+    // title line, because it describes the row rather than the editor.
+    //
+    // The panel is a plain element, so a `Setting` inside it lays each control
+    // out on its own line: a column, not one control after another.
+    rowSettingsPanel(row) {
+        const panel = document.createElement("div");
+        panel.classList.add("step-row-panel");
+        panel.style.cssText = "display:none;padding-left:24px;";
+        row.settingEl.insertAdjacentElement("afterend", panel);
+        row.addExtraButton(btn => {
+            btn.setIcon("settings")
+                .setTooltip("Settings")
+                .onClick(() => {
+                    const open = panel.style.display === "none";
+                    panel.style.display = open ? "" : "none";
+                    try {
+                        btn.extraSettingsEl.setAttribute("aria-expanded", open ? "true" : "false");
+                        btn.extraSettingsEl.classList.toggle("is-active", open);
+                    } catch (e) { /* no button element to label */ }
+                });
+            // The gear says what it does even before it is first clicked.
+            try {
+                btn.extraSettingsEl.setAttribute("aria-label", "Settings");
+                btn.extraSettingsEl.setAttribute("aria-expanded", "false");
+            } catch (e) { /* no button element to label */ }
+        });
+        return panel;
+    }
+
     display() {
         const { containerEl } = this;
         containerEl.empty();
 
-        // A folder row carries two dropdowns, a template field, a colour
-        // picker and a bin. Left to itself the setting row keeps the controls
-        // on one unwrapped line, so the narrow settings pane squeezes the
-        // name and description into a column one letter wide. The row wraps
-        // instead: name and description full width, controls beneath them,
-        // each control wide enough to read.
+        // A list or folder row is its name, its colour and its buttons on one
+        // line. Its settings hang below in a panel the gear opens, one control
+        // per line and indented, so the panel reads as belonging to the row
+        // above it rather than as another row on the page.
         if (!document.getElementById("step-linker-settings-style")) {
             const style = document.createElement("style");
             style.id = "step-linker-settings-style";
             style.textContent = [
-                ".step-folder-row {",
-                "  flex-direction: column;",
-                "  align-items: stretch;",
+                ".step-row-panel {",
+                "  margin: 0 0 10px 0;",
+                "  padding-left: 12px;",
+                "  border-left: 2px solid var(--background-modifier-border);",
                 "}",
-                ".step-folder-row .setting-item-info {",
-                "  margin-bottom: 8px;",
+                ".step-row-panel .setting-item {",
+                "  border-top: none;",
+                "  padding: 6px 0;",
+                "  align-items: center;",
                 "}",
-                ".step-folder-row .setting-item-control {",
-                "  flex-wrap: wrap;",
-                "  justify-content: flex-start;",
-                "  gap: 6px;",
+                ".step-row-panel .setting-item-name {",
+                "  font-size: var(--font-ui-small);",
+                "  font-weight: normal;",
+                "  color: var(--text-muted);",
                 "}",
-                ".step-folder-row .setting-item-control select {",
-                "  min-width: 104px;",
+                ".step-row-panel .setting-item-info {",
+                "  margin-right: 12px;",
+                "}",
+                ".step-row-panel .setting-item-control {",
                 "  flex: 0 0 auto;",
                 "}",
-                ".step-folder-row .setting-item-control input[type='text'] {",
-                "  min-width: 200px;",
-                "  flex: 1 1 200px;",
+                ".step-row-panel select {",
+                "  min-width: 130px;",
                 "}",
-                ".step-folder-row .setting-item-control .setting-item-control {",
+                ".step-row-panel .checkbox-container {",
+                "  margin-left: auto;",
+                "}",
+                // A folder's name is a whole path, and a theme that lets a
+                // setting-item wrap pushes the row's buttons onto a line of
+                // their own. Keep the row on one line like a list row: the
+                // name takes what room is left and truncates, the buttons keep
+                // their place beside the title.
+                ".step-folder-row {",
                 "  flex-wrap: nowrap;",
+                "  align-items: center;",
                 "}",
-                ".step-folder-row select {",
-                "  max-width: 140px;",
+                ".step-folder-row .setting-item-info {",
+                "  min-width: 0;",
+                "  flex: 1 1 auto;",
+                "}",
+                ".step-folder-row .setting-item-name {",
+                "  overflow: hidden;",
+                "  text-overflow: ellipsis;",
+                "  white-space: nowrap;",
+                "}",
+                ".step-folder-row .setting-item-control {",
+                "  gap: 6px;",
+                "  flex: 0 0 auto;",
+                "  flex-wrap: nowrap;",
                 "}",
             ].join("\n");
             document.head.appendChild(style);
@@ -1776,26 +1870,9 @@ class StepBibleLinkerSettingTab extends PluginSettingTab {
 
         containerEl.createEl("h2", { text: "STEP Bible Linker Settings" });
 
-        const serverStatus = new Setting(containerEl)
-            .setName("STEP Bible localhost")
-            .setDesc("STEP Bible must be installed on this computer and running at http://localhost:8989. It is the only source of Bible text the plugin reads.");
-        serverStatus.settingEl.style.alignItems = "flex-start";
-
-        const statusLine = serverStatus.descEl.createEl("div");
-        statusLine.style.marginTop = "6px";
-        statusLine.style.fontSize = "12px";
-        statusLine.style.fontWeight = "bold";
-        statusLine.setText("Checking…");
-        this.plugin.isLocalStepRunning().then(up => {
-            statusLine.setText(up ? "● Running" : "● Offline — start STEP Bible, then reopen this tab");
-            statusLine.style.color = up ? "#4caf50" : "var(--text-error)";
-        });
-
-        containerEl.createEl("h3", { text: "STEP Note bars" });
-
         new Setting(containerEl)
             .setName("Bible notes folder")
-            .setDesc("Vault folder holding one markdown file per note type (list). Lists and folder categories are the only places notes are scanned for: a note anywhere else draws no bars.")
+            .setDesc("Notes in this folder are scanned for Bible references and treated as lists.")
             .addText(text => {
                 text
                     .setPlaceholder("e.g. Folder/File")
@@ -1811,20 +1888,27 @@ class StepBibleLinkerSettingTab extends PluginSettingTab {
                 });
             });
 
-        // There is no colour setting for notes at large: only lists and folder
-        // categories draw bars, and each of those carries its own colour.
+        new Setting(containerEl)
+            .setName("Always open new STEP tab")
+            .setDesc("Otherwise existing STEP tabs are reused when a passage is opened.")
+            .addToggle(toggle => toggle
+                .setValue(this.plugin.settings.alwaysOpenNewStepTab === true)
+                .onChange(async (value) => {
+                    this.plugin.settings.alwaysOpenNewStepTab = value;
+                    await this.plugin.saveSettings();
+                }));
 
-        // LISTS SECTION: one row per markdown file in the Bible notes folder.
-        // Colour, default source, edit and delete all live here, together with
-        // the rest of the note-bar settings. The files are read from the vault
-        // on every render, so a file created, renamed or deleted elsewhere is
-        // reflected here without a reload — and only markdown files that are
-        // actually in the folder are listed, never stale colour entries.
+        new Setting(containerEl)
+            .setName("Load text popout for visible passages")
+            .setDesc("When hovering a link, detect if the passage is already open in STEP, and highlight the text rather than loading a popout.")
+            .addToggle(toggle => toggle
+                .setValue(this.plugin.settings.popoutVisiblePassages !== false)
+                .onChange(async (value) => {
+                    this.plugin.settings.popoutVisiblePassages = value;
+                    await this.plugin.saveSettings();
+                }));
+
         containerEl.createEl("h3", { text: "Lists" });
-        containerEl.createEl("p", {
-            text: "One row per markdown file in the Bible notes folder. The colour is the bar colour for that list's notes. The default source is written into the heading of every new section filed into the list; change it in the editor and the edit wins. Edit opens the file; delete removes it.",
-            cls: "setting-item-description",
-        });
 
         const listFolderPath = (this.plugin.settings.noteTypesFolder || "").trim().replace(/\/+$/, "");
         const listFiles = listFolderPath
@@ -1848,6 +1932,9 @@ class StepBibleLinkerSettingTab extends PluginSettingTab {
             for (const name of Object.keys(this.plugin.settings.listDefaultSources || {})) {
                 if (!liveNames.has(name)) { delete this.plugin.settings.listDefaultSources[name]; pruned = true; }
             }
+            for (const name of Object.keys(this.plugin.settings.noteOpenModes || {})) {
+                if (!liveNames.has(name)) { delete this.plugin.settings.noteOpenModes[name]; pruned = true; }
+            }
         }
         if (pruned) this.plugin.saveSettings();
 
@@ -1869,7 +1956,10 @@ class StepBibleLinkerSettingTab extends PluginSettingTab {
                 this.plugin.settings.typedColours[name] = listPalette[Object.keys(this.plugin.settings.typedColours).length % listPalette.length];
                 this.plugin.saveSettings();
             }
-            new Setting(containerEl)
+            // The title line is the name and its colour, then the gear that
+            // holds this list's settings, then edit and delete. Everything the
+            // editor does lives in the panel the gear opens.
+            const listRow = new Setting(containerEl)
                 .setName(name)
                 .addColorPicker(color => color
                     .setValue(this.plugin.settings.typedColours[name])
@@ -1877,10 +1967,81 @@ class StepBibleLinkerSettingTab extends PluginSettingTab {
                         this.plugin.settings.typedColours[name] = value;
                         await this.plugin.saveSettings();
                         this.plugin.refreshNoteDots();
+                    }));
+            const listPanel = this.rowSettingsPanel(listRow);
+            listRow
+                .addExtraButton(btn => btn
+                    .setIcon("edit")
+                    .setTooltip("Open this list for editing")
+                    .onClick(async () => {
+                        const f = this.app.vault.getAbstractFileByPath(file.path);
+                        if (!f) { new Notice(`"${name}.md" no longer exists.`); return; }
+                        await this.app.workspace.getLeaf("tab").openFile(f);
                     }))
+                .addExtraButton(btn => btn
+                    .setIcon("trash")
+                    .setTooltip("Delete this list: removes the file, its colour and its settings")
+                    .onClick(async () => {
+                        const f = this.app.vault.getAbstractFileByPath(file.path);
+                        if (f) await this.app.vault.delete(f);
+                        delete this.plugin.settings.typedColours[name];
+                        delete this.plugin.settings.listDefaultSources[name];
+                        if (this.plugin.settings.noteOpenModes) delete this.plugin.settings.noteOpenModes[name];
+                        if (this.plugin.settings.listShowPassage) delete this.plugin.settings.listShowPassage[name];
+                        if (this.plugin.settings.listCaretTargets) delete this.plugin.settings.listCaretTargets[name];
+                        await this.plugin.saveSettings();
+                        this.plugin.refreshNoteDots();
+                        this.display();
+                    }));
+
+            // The panel: one control per line, in a column, so a list's
+            // settings read top to bottom rather than running off the row.
+            new Setting(listPanel)
+                .setName("Open in")
+                .addDropdown(dd => {
+                    for (const m of OPEN_MODES) dd.addOption(m, OPEN_MODE_LABELS[m]);
+                    dd.setValue(openModeOf((this.plugin.settings.noteOpenModes || {})[name]));
+                    dd.onChange(async (value) => {
+                        const mode = openModeOf(value);
+                        if (!this.plugin.settings.noteOpenModes) this.plugin.settings.noteOpenModes = {};
+                        if (mode === DEFAULT_OPEN_MODE) delete this.plugin.settings.noteOpenModes[name];
+                        else this.plugin.settings.noteOpenModes[name] = mode;
+                        await this.plugin.saveSettings();
+                    });
+                });
+
+            new Setting(listPanel)
+                .setName("Show passage in editor")
+                .addToggle(toggle => toggle
+                    .setValue((this.plugin.settings.listShowPassage || {})[name] !== false)
+                    .onChange(async (value) => {
+                        if (!this.plugin.settings.listShowPassage) this.plugin.settings.listShowPassage = {};
+                        if (value) delete this.plugin.settings.listShowPassage[name];
+                        else this.plugin.settings.listShowPassage[name] = false;
+                        await this.plugin.saveSettings();
+                        this.plugin.refreshNoteBars();
+                    }));
+
+            new Setting(listPanel)
+                .setName("Start cursor from")
+                .addDropdown(dd => {
+                    for (const t of CARET_TARGETS) dd.addOption(t, CARET_LABELS[t]);
+                    dd.setValue(caretTargetOf((this.plugin.settings.listCaretTargets || {})[name]));
+                    dd.onChange(async (value) => {
+                        const target = caretTargetOf(value);
+                        if (!this.plugin.settings.listCaretTargets) this.plugin.settings.listCaretTargets = {};
+                        if (target === DEFAULT_CARET_TARGET) delete this.plugin.settings.listCaretTargets[name];
+                        else this.plugin.settings.listCaretTargets[name] = target;
+                        await this.plugin.saveSettings();
+                        this.plugin.refreshNoteBars();
+                    });
+                });
+
+            new Setting(listPanel)
+                .setName("Default source")
                 .addText(text => {
                     text
-                        .setPlaceholder("Default source")
+                        .setPlaceholder("None")
                         .setValue((this.plugin.settings.listDefaultSources || {})[name] || "")
                         .onChange(async (value) => {
                             this.plugin.settings.listDefaultSources[name] = value.trim();
@@ -1901,34 +2062,14 @@ class StepBibleLinkerSettingTab extends PluginSettingTab {
                         this.plugin.settings.listDefaultSources[name] = value;
                         await this.plugin.saveSettings();
                     });
-                })
-                .addExtraButton(btn => btn
-                    .setIcon("edit")
-                    .setTooltip("Open this list for editing")
-                    .onClick(async () => {
-                        const f = this.app.vault.getAbstractFileByPath(file.path);
-                        if (!f) { new Notice(`"${name}.md" no longer exists.`); return; }
-                        await this.app.workspace.getLeaf("tab").openFile(f);
-                    }))
-                .addExtraButton(btn => btn
-                    .setIcon("trash")
-                    .setTooltip("Delete this list: removes the file, its colour and its default source")
-                    .onClick(async () => {
-                        const f = this.app.vault.getAbstractFileByPath(file.path);
-                        if (f) await this.app.vault.delete(f);
-                        delete this.plugin.settings.typedColours[name];
-                        delete this.plugin.settings.listDefaultSources[name];
-                        await this.plugin.saveSettings();
-                        this.plugin.refreshNoteDots();
-                        this.display();
-                    }));
+                });
         }
 
         // A new list is just a markdown file in the folder, with a colour so
         // its row shows up straight away.
         new Setting(containerEl)
             .setName("Add list")
-            .setDesc("Creates a new markdown file in the Bible notes folder.")
+            .setDesc("Creates a new markdown file in the Bible notes folder. This process can also be done manually")
             .addText(text => {
                 text.inputEl.classList.add("step-new-list-input");
                 text.setPlaceholder("New list name");
@@ -1956,11 +2097,7 @@ class StepBibleLinkerSettingTab extends PluginSettingTab {
         // FOLDERS SECTION: notes in these folders are scanned for references and
         // drawn with the folder's settings. The closest parent folder wins; the
         // Bible notes folder is never listed, because its notes are lists.
-        containerEl.createEl("h3", { text: "Folder categories" });
-        containerEl.createEl("p", {
-            text: "Each folder is a category. A note in one is treated as a single segment of that category: the reference in the place you choose below is the note's main passage, and every other reference in the file is a crosslink to it — even when there is no main passage. A reference that is not in that place is a crosslink, so a note without one there has no main passage at all. Set a place to None to keep no passage (or no source): the note's field disappears from the editor. A note in a subfolder uses the settings of its closest parent folder. The Bible notes folder is not listed: notes directly inside it are lists and keep their own per-list colours.",
-            cls: "setting-item-description",
-        });
+        containerEl.createEl("h3", { text: "Folders" });
 
         const configuredFolders = Object.keys(this.plugin.settings.folderSettings || {}).sort();
         if (!configuredFolders.length) {
@@ -1971,9 +2108,37 @@ class StepBibleLinkerSettingTab extends PluginSettingTab {
         }
         for (const folder of configuredFolders) {
             const fs = this.plugin.settings.folderSettings[folder];
+            // The title line is the folder's name and its colour, then the gear
+            // that holds its settings, then the bin. Nothing else shows until
+            // the gear is clicked.
             const row = new Setting(containerEl)
                 .setName(folder)
-                .setDesc("Reference and Source: where the note keeps them — first line, last line (above any footnotes), first footnote, or None for no passage (or no source) at all. A reference the folder does not name a place for is a crosslink, never the main passage. One line holds both when they share a place. Template: the note opened when adding one here. Swatch: this category's bar colour.")
+                .addColorPicker(color => color
+                    .setValue(fs.colour || FALLBACK_BAR_COLOUR)
+                    .onChange(async (value) => {
+                        fs.colour = value;
+                        await this.plugin.saveSettings();
+                        this.plugin.refreshNoteDots();
+                    }));
+            const folderPanel = this.rowSettingsPanel(row);
+            row.addExtraButton(btn => btn
+                .setIcon("trash")
+                .setTooltip("Remove folder from Bible reference scans")
+                .onClick(async () => {
+                    this.plugin.removeFolderSetting(folder);
+                    await this.plugin.saveSettings();
+                    this.plugin.refreshNoteDots();
+                    this.display();
+                }));
+            row.settingEl.style.paddingLeft = "24px";
+            row.settingEl.classList.add("step-folder-row");
+            // The name truncates to stay on the title line, so keep the whole
+            // path reachable on hover.
+            try { row.nameEl.setAttribute("title", folder); } catch (e) { /* no nameEl */ }
+
+            // The panel: one setting per line, in a column.
+            new Setting(folderPanel)
+                .setName("Reference position")
                 .addDropdown(dd => {
                     for (const p of PLACEMENTS) dd.addOption(p, PLACEMENT_LABELS[p]);
                     dd.setValue(placementOf(fs.refPlacement, DEFAULT_REF_PLACEMENT));
@@ -1981,8 +2146,12 @@ class StepBibleLinkerSettingTab extends PluginSettingTab {
                         fs.refPlacement = placementOf(value, DEFAULT_REF_PLACEMENT);
                         await this.plugin.saveSettings();
                         this.plugin.refreshNoteDots();
+                        this.plugin.refreshNoteBars();
                     });
-                })
+                });
+
+            new Setting(folderPanel)
+                .setName("Source Position")
                 .addDropdown(dd => {
                     for (const p of PLACEMENTS) dd.addOption(p, PLACEMENT_LABELS[p]);
                     dd.setValue(placementOf(fs.srcPlacement, DEFAULT_SRC_PLACEMENT));
@@ -1990,77 +2159,64 @@ class StepBibleLinkerSettingTab extends PluginSettingTab {
                         fs.srcPlacement = placementOf(value, DEFAULT_SRC_PLACEMENT);
                         await this.plugin.saveSettings();
                         this.plugin.refreshNoteDots();
+                        this.plugin.refreshNoteBars();
                     });
-                })
+                });
+
+            new Setting(folderPanel)
+                .setName("Open editor in")
+                .addDropdown(dd => {
+                    for (const m of OPEN_MODES) dd.addOption(m, OPEN_MODE_LABELS[m]);
+                    dd.setValue(openModeOf(fs.openMode));
+                    dd.onChange(async (value) => {
+                        fs.openMode = openModeOf(value);
+                        await this.plugin.saveSettings();
+                    });
+                });
+
+            new Setting(folderPanel)
+                .setName("Show passage text in editor")
+                .addToggle(toggle => toggle
+                    .setValue(fs.showPassage !== false)
+                    .onChange(async (value) => {
+                        fs.showPassage = value;
+                        await this.plugin.saveSettings();
+                        this.plugin.refreshNoteBars();
+                    }));
+
+            new Setting(folderPanel)
+                .setName("Start cursor in editor from")
+                .addDropdown(dd => {
+                    for (const t of CARET_TARGETS) dd.addOption(t, CARET_LABELS[t]);
+                    dd.setValue(caretTargetOf(fs.caretTarget));
+                    dd.onChange(async (value) => {
+                        fs.caretTarget = caretTargetOf(value);
+                        await this.plugin.saveSettings();
+                        this.plugin.refreshNoteBars();
+                    });
+                });
+
+            new Setting(folderPanel)
+                .setName("Template")
                 .addText(text => {
                     text
-                        .setPlaceholder("Template note")
+                        .setPlaceholder("None")
                         .setValue(fs.template || "")
                         .onChange(async (value) => {
                             fs.template = value.trim();
                             await this.plugin.saveSettings();
                         });
                     text.inputEl.setAttribute("aria-label", "Template note");
-                    text.inputEl.title = "Template note for this folder. Leave empty for a blank note; the reference and source are written where the dropdowns put them.";
                     new FileSuggest(this.app, text.inputEl, async (path) => {
                         fs.template = path;
                         await this.plugin.saveSettings();
                     });
-                })
-                .addColorPicker(color => color
-                    .setValue(fs.colour || FALLBACK_BAR_COLOUR)
-                    .onChange(async (value) => {
-                        fs.colour = value;
-                        await this.plugin.saveSettings();
-                        this.plugin.refreshNoteDots();
-                    }))
-                .addExtraButton(btn => btn
-                    .setIcon("trash")
-                    .setTooltip("Remove folder from Bible reference scans")
-                    .onClick(async () => {
-                        this.plugin.removeFolderSetting(folder);
-                        await this.plugin.saveSettings();
-                        this.plugin.refreshNoteDots();
-                        this.display();
-                    }));
-            row.settingEl.style.paddingLeft = "24px";
-            row.settingEl.classList.add("step-folder-row");
-
-            // The bin acts on one folder, but an icon alone does not say so.
-            // Label it in place, so the row reads "… colour  Remove folder
-            // from Bible reference scans  bin".
-            const binBtn = row.controlEl.querySelector("button.clickable-icon:last-of-type");
-            if (binBtn) {
-                binBtn.setAttribute("aria-label", "Remove folder from Bible reference scans");
-                const binLabel = document.createElement("span");
-                binLabel.classList.add("step-remove-folder-label");
-                binLabel.textContent = "Remove folder from Bible reference scans";
-                binLabel.style.cssText = "font-size:var(--font-ui-smaller);color:var(--text-muted);margin-left:8px;align-self:center;cursor:pointer;";
-                // The label does the same as the bin, so it cannot mislead by
-                // sitting next to a button it does not belong to.
-                binLabel.addEventListener("click", () => binBtn.click());
-                binBtn.parentElement.insertBefore(binLabel, binBtn);
-            }
-            // The two dropdowns look alike; name them so the row reads as
-            // "Reference … Source … Template … colour … delete".
-            const selects = row.controlEl.querySelectorAll("select");
-            ["Reference", "Source"].forEach((label, i) => {
-                const sel = selects[i];
-                if (!sel || !sel.parentElement) return;
-                sel.setAttribute("aria-label", label);
-                sel.title = label === "Reference"
-                    ? "Where a new note keeps its passage"
-                    : "Where a new note keeps its source";
-                const span = document.createElement("span");
-                span.textContent = label;
-                span.style.cssText = "font-size:var(--font-ui-smaller);color:var(--text-muted);margin:0 4px 0 8px;";
-                sel.parentElement.insertBefore(span, sel);
-            });
+                });
         }
 
         const addFolderRow = new Setting(containerEl)
             .setName("Add folder")
-            .setDesc("Pick an existing vault folder. New folders are made in the file explorer, not here.")
+            .setDesc("Choose an existing folder.")
             .addText(text => {
                 text.inputEl.classList.add("step-add-folder-input");
                 text.setPlaceholder("Folder path");
@@ -2085,33 +2241,6 @@ class StepBibleLinkerSettingTab extends PluginSettingTab {
                     this.display();
                 }));
         addFolderRow.settingEl.style.paddingLeft = "24px";
-
-        // NOTE TYPES SECTION: a live list of type files with edit/delete.
-        // LINK POPOUT SECTION
-        containerEl.createEl("h3", { text: "Link popout" });
-
-        new Setting(containerEl)
-            .setName("Load text popout for visible passages")
-            .setDesc("When a link's verses are already showing in the STEP pane, the popout names that instead of loading the text. Click the label in the popout to load it anyway.")
-            .addToggle(toggle => toggle
-                .setValue(this.plugin.settings.popoutVisiblePassages !== false)
-                .onChange(async (value) => {
-                    this.plugin.settings.popoutVisiblePassages = value;
-                    await this.plugin.saveSettings();
-                }));
-
-        // SEARCH MODAL
-        containerEl.createEl("h3", { text: "Search modal" });
-
-        new Setting(containerEl)
-            .setName("Always open new STEP tab")
-            .setDesc("On, every searched reference opens in a fresh tab. Off, an open STEP pane is reused: the one you are looking at, otherwise one that is on screen, otherwise the first STEP pane open. With no STEP pane open, a new tab is opened either way. The same toggle sits in the modal's settings drawer.")
-            .addToggle(toggle => toggle
-                .setValue(this.plugin.settings.alwaysOpenNewStepTab === true)
-                .onChange(async (value) => {
-                    this.plugin.settings.alwaysOpenNewStepTab = value;
-                    await this.plugin.saveSettings();
-                }));
 
         const globalList = this.plugin.settings.globalVersions || [];
 
@@ -4098,6 +4227,11 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
         // A popout window of its own, half the screen's width and height, so
         // the note sits beside the text you are reading instead of covering
         // it. Moving the tab into the main window docks it; see finish().
+        //
+        // The list or folder category this note belongs to may instead ask for
+        // an ordinary tab: then no window is opened and none is sized.
+        const openMode = this.noteOpenModeFor(path);
+        const wantsWindow = openMode !== "tab";
         let leaf = null;
         // The window is created at Obsidian's default size and the note paints
         // into it immediately, so shrinking it afterwards reads as a large
@@ -4123,7 +4257,7 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
                 setTimeout(reveal, 400);
             } catch (e) { /* a fixed-size manager still opens it usable */ }
         };
-        const windowOpenRef = this.app.workspace.on("window-open", (win) => sizePopout(win));
+        const windowOpenRef = wantsWindow ? this.app.workspace.on("window-open", (win) => sizePopout(win)) : null;
         // Resizing a window after it exists can still show one frame at the
         // old size. Obsidian builds popouts with window.open, so the size is
         // given at creation instead: the window is born at half-screen and
@@ -4131,7 +4265,7 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
         // nothing else in Obsidian is affected.
         const realOpen = window.open;
         let patchedOpen = null;
-        try {
+        if (wantsWindow) try {
             patchedOpen = window.open = function (url, name, features) {
                 let extra = "";
                 try {
@@ -4149,7 +4283,9 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
             };
         } catch (e) { patchedOpen = null; }
         try {
-            leaf = this.app.workspace.getLeaf("window");
+            // A tab is an ordinary tab in the main window: no window to size,
+            // nothing to move. A popout gets a leaf of its own window.
+            leaf = wantsWindow ? this.app.workspace.getLeaf("window") : this.app.workspace.getLeaf("tab");
             if (!leaf || !leaf.openFile) leaf = this.app.workspace.getLeaf(true);
         } catch (e) {
             leaf = this.app.workspace.getLeaf(true);
@@ -4160,7 +4296,12 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
         await leaf.openFile(draftFile);
 
         const view = leaf.view;
-        const root = view && view.containerEl;
+        // `let`, not `const`: the tab can be moved to another window, and
+        // Obsidian then gives the leaf a fresh container element. Everything
+        // this window paints is re-installed into whatever container the leaf
+        // has now — see mountUI, which is what makes a docked editor still the
+        // same editor.
+        let root = view && view.containerEl;
         // The window this editor was born in. If the tab is moved to the main
         // window later, the leaf's document stops being this one.
         const popWin = root && root.ownerDocument ? root.ownerDocument.defaultView : null;
@@ -4192,7 +4333,7 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
         root.style.flexDirection = "column";
         root.style.height = "100%";
 
-        const content = view.contentEl || root;
+        let content = view.contentEl || root;
         content.style.flex = "1 1 auto";
         content.style.minHeight = "0";
 
@@ -4205,6 +4346,12 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
             FALLBACK_BAR_COLOUR;
 
         const head = doc.createElement("div");
+        // The passage's verses are optional: where this note's list or folder
+        // says not to show them, the panel is built but never hung in the
+        // editor and never filled, so the window opens straight onto its bar
+        // and the note. The setting is re-read live below, so changing it for
+        // this list or folder empties an open editor.
+        let showPassage = this.noteShowPassageFor(path);
         // The passage sits on the note's own surface with no outline of its
         // own. Only the verse text scrolls: the reference row and its arrow
         // stay put.
@@ -4256,7 +4403,6 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
         verseScroll.appendChild(verseBox);
         head.appendChild(verseScroll);
         applyCollapsed();
-        root.insertBefore(head, content);
 
         // ---- the top bar: title, source, actions --------------------------
         // The bar sits above the passage, in the note's own solid colour, and
@@ -4417,6 +4563,7 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
         const saveBtn = doc.createElement("button");
         saveBtn.type = "button";
         saveBtn.title = "Save";
+        saveBtn.setAttribute("aria-label", "Save");
         saveBtn.style.cssText = iconBtnStyle;
         try { setIcon(saveBtn, "lucide-check"); } catch (e) { saveBtn.textContent = "\u2713"; }
         bar.appendChild(cancelBtn);
@@ -4430,7 +4577,76 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
             "letter-spacing:0.01em;opacity:0.85;user-select:none;color:" + barInk(barColour) + ";";
         bar.appendChild(hintEl);
         doc.head.appendChild(fieldStyleEl);
-        root.insertBefore(bar, head);
+
+        // ---- one editor, whatever window it lives in ----------------------
+        // A tab dragged out of its popout into the main window (or back) does
+        // not keep the DOM it was built with: Obsidian moves or rebuilds the
+        // view, so `containerEl` becomes a new element and the document
+        // becomes another one. Everything installed into the old one — the
+        // bar, the passage, the stylesheet that hides the tab's own chrome —
+        // would be left behind in a dead element: the tab then showed the bare
+        // draft file, and the buttons on a bar that was no longer anywhere went
+        // dead because the window believed it had already finished.
+        //
+        // So the painting is a function that can run again, against the leaf's
+        // current container and document, and it runs on a slow tick as well
+        // as once now.
+        let finished = false;
+        let mountRoot = null;
+        let mountDoc = null;
+        let keyDoc = null;      // the document the key handler is on
+        let keyHandler = null;  // set once the buttons exist, below
+        let tintStyleEl = null; // folder notes only, made below
+        const currentRoot = () => {
+            try { return (leaf.view && leaf.view.containerEl) || root; } catch (e) { return root; }
+        };
+        const mountUI = () => {
+            if (finished) return;
+            const r = currentRoot();
+            if (!r || !r.isConnected) return;
+            const d = r.ownerDocument || doc;
+            const c = (leaf.view && leaf.view.contentEl) || null;
+            if (mountRoot && mountRoot !== r) {
+                try { mountRoot.classList.remove(chromeClass); } catch (e) { /* gone */ }
+            }
+            root = r;
+            if (c) content = c;
+            r.classList.add(chromeClass);
+            r.style.display = "flex";
+            r.style.flexDirection = "column";
+            r.style.height = "100%";
+            if (c) {
+                c.style.flex = "1 1 auto";
+                c.style.minHeight = "0";
+            }
+            // The bar first, the passage under it, then the editor. Anchored to
+            // the view's content element when there is one; appended when the
+            // container is the content.
+            if (bar.parentNode !== r || (showPassage && head.parentNode !== r)) {
+                const anchorP = (c && c.parentNode === r) ? c : null;
+                try {
+                    r.insertBefore(bar, anchorP);
+                    if (showPassage) r.insertBefore(head, anchorP);
+                } catch (e) { /* moved mid-insert */ }
+            }
+            mountRoot = r;
+            // The stylesheet and the input styling belong to the document the
+            // tab is in now. A node moving between documents is adopted, so the
+            // same elements can be re-hung.
+            if (mountDoc !== d) {
+                [chrome, fieldStyleEl, tintStyleEl].filter(Boolean).forEach((el) => {
+                    try { d.head.appendChild(el); } catch (e) { /* no head */ }
+                });
+                mountDoc = d;
+            }
+            // The key handler follows the document too: Ctrl+Enter, Escape.
+            if (keyHandler && keyDoc !== d) {
+                if (keyDoc) { try { keyDoc.removeEventListener("keydown", keyHandler, true); } catch (e) {} }
+                try { d.addEventListener("keydown", keyHandler, true); } catch (e) {}
+                keyDoc = d;
+            }
+        };
+        mountUI();
 
         // Pure black or pure white, whichever the surface can carry better.
         // The theme's own text colour is usually right, but a themed surface
@@ -4463,7 +4679,6 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
         // After a mode switch the view is a new instance, so read the editor
         // from the leaf rather than the one captured before it.
         const editor = (leaf.view && leaf.view.editor) || view.editor;
-        let finished = false;
         let closeWatch = null;
         let winFocusHandler = null;
         let noteChangeRef = null;
@@ -4482,6 +4697,7 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
                 return "rgba(" + ((n >> 16) & 255) + "," + ((n >> 8) & 255) + "," + (n & 255) + "," + a + ")";
             };
             const tintEl = doc.createElement("style");
+            tintStyleEl = tintEl;
             tintEl.textContent =
                 ".step-note-ref-mark{background:" + tint(barColour, 0.16) + ";" +
                 "border-radius:2px;box-shadow:inset 0 -2px 0 " + tint(barColour, 0.55) + ";" +
@@ -4511,7 +4727,8 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
                 if (live) redrawFolderFields(live);
                 if (refreshFields) refreshFields();
             };
-            try { this.plugin._noteBarRefreshers.add(barRefresher); } catch (e) { barRefresher = null; }
+            // `this` is the plugin here; the registry is its own field.
+            try { this._noteBarRefreshers.add(barRefresher); } catch (e) { barRefresher = null; }
             try {
                 noteChangeRef = this.app.workspace.on("editor-change", () => {
                     if (finished) return;
@@ -4519,42 +4736,106 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
                 });
             } catch (e) { noteChangeRef = null; }
         }
+        // Every editor listens for settings changes, not only a folder note's:
+        // the passage is shown or hidden in an open editor the moment the
+        // toggle is flipped there.
+        if (!barRefresher) {
+            barRefresher = () => { applyPassageSetting(); };
+            try { this._noteBarRefreshers.add(barRefresher); } catch (e) { barRefresher = null; }
+        } else {
+            const folderRefresher = barRefresher;
+            barRefresher = () => { applyPassageSetting(); folderRefresher(); };
+            try {
+                this._noteBarRefreshers.delete(folderRefresher);
+                this._noteBarRefreshers.add(barRefresher);
+            } catch (e) { barRefresher = folderRefresher; }
+        }
 
-        // The caret starts where the note starts, and the editor has the
-        // keyboard, so typing can begin without a click.
+        // The caret starts in the name field, not in the text. The title is
+        // what names the note, and from there Tab walks name -> passage ->
+        // source -> text, so a new note can be filled in without the mouse.
         //
         // Focusing once, shortly after open, is not enough: the popout window
         // itself is not focused yet at that point (the OS gives it focus a
         // moment later), and the mode switch replaces the editor instance. So
         // focus is retried for the first second, until it takes — and stops
         // early the moment the user has focused something in the window that
-        // isn't the editor, so their click is never overridden.
+        // isn't this field, so their click is never overridden.
         const focusEditor = () => {
             if (finished) return true;
             const live = (leaf.view && leaf.view.editor) || editor;
-            if (!live) return false;
+            let fdoc = null;
+            try {
+                fdoc = (leaf.view && leaf.view.containerEl && leaf.view.containerEl.ownerDocument) || null;
+            } catch (e) { fdoc = null; }
             // Someone has already put the caret where they want it.
             try {
-                const doc = (leaf.view && leaf.view.containerEl && leaf.view.containerEl.ownerDocument) || null;
-                const active = doc && doc.activeElement;
-                const inEditor = active && live.cm && live.cm.dom && live.cm.dom.contains(active);
-                const isBody = !active || active === doc.body || active === doc.documentElement;
+                const active = fdoc && fdoc.activeElement;
+                const inEditor = active && live && live.cm && live.cm.dom && live.cm.dom.contains(active);
+                const isBody = !active || active === fdoc.body || active === fdoc.documentElement;
                 const onField = active && root.contains(active) && !inEditor && !isBody;
-                if (onField) return true;
+                if (onField || inEditor) return true;
             } catch (e) { /* fall through and focus */ }
             try {
                 if (popWin && popWin !== window && popWin.focus) popWin.focus();
             } catch (e) { /* the window may be gone */ }
+            // Where the caret starts is set for the note's list or folder: the
+            // title, the reference, the source, or straight into the text. A
+            // field that this note does not have — an ordinary note has no
+            // reference, a folder set to None shows no source box — is skipped
+            // for the next one along, so the chosen target never leaves the
+            // caret nowhere.
+            const wanted = this.noteCaretTargetFor(path);
+            const at = CARET_TARGETS.indexOf(wanted);
+            const order = CARET_TARGETS.slice(at >= 0 ? at : 0);
+            for (const target of order) {
+                if (target === "text") {
+                    if (focusNoteText()) return true;
+                    continue;
+                }
+                const el = target === "title" ? titleInput
+                    : target === "ref" ? refInput
+                    : target === "source" ? sourceInput
+                    : null;
+                if (!el || el.style.display === "none" || !el.isConnected) continue;
+                try {
+                    el.focus();
+                    const n = String(el.value || "").length;
+                    try { el.setSelectionRange(n, n); } catch (e) { /* not selectable */ }
+                    return fdoc ? fdoc.activeElement === el : true;
+                } catch (e) { return false; }
+            }
+            // Nothing along the way could take the caret (a note with no
+            // fields at all, say): the title is always there.
             try {
-                live.setCursor({ line: 0, ch: 0 });
-                live.scrollIntoView({ from: { line: 0, ch: 0 }, to: { line: 0, ch: 0 } }, true);
-                live.focus();
-            } catch (e) { return false; }
-            try {
-                const doc = leaf.view.containerEl.ownerDocument;
-                return doc.activeElement === doc.body ? false : !!live.hasFocus();
-            } catch (e) { return false; }
+                if (titleInput.isConnected) {
+                    titleInput.focus();
+                    const n = String(titleInput.value || "").length;
+                    try { titleInput.setSelectionRange(n, n); } catch (e) { /* not selectable */ }
+                    return fdoc ? fdoc.activeElement === titleInput : true;
+                }
+            } catch (e) { /* nothing to focus */ }
+            return false;
         };
+        // Tab out of the bar's last field goes into the note's text, so the
+        // fields and the editor read as one form. The buttons sit after the
+        // fields in the document, and are deliberately skipped.
+        const focusNoteText = () => {
+            const live = (leaf.view && leaf.view.editor) || editor;
+            if (!live) return false;
+            try { live.focus(); return true; } catch (e) { return false; }
+        };
+        [titleInput, refInput, sourceInput].forEach((el) => {
+            if (!el) return;
+            el.addEventListener("keydown", (ev) => {
+                if (ev.key !== "Tab" || ev.shiftKey || ev.altKey || ev.ctrlKey || ev.metaKey) return;
+                const fields = [titleInput, refInput, sourceInput]
+                    .filter((f) => f && f.style.display !== "none");
+                if (fields[fields.length - 1] !== el) return;
+                ev.preventDefault();
+                focusNoteText();
+            });
+        });
         // First attempt after the mode switch has settled, then keep trying
         // while the window is still taking focus.
         [0, 80, 250, 500, 900].forEach((ms) => setTimeout(focusEditor, ms));
@@ -4597,9 +4878,11 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
             return !popWin || popWin === window || win !== popWin;
         };
         // Leave the leaf as a normal tab showing the real note, or close it if
-        // it is still our popout.
-        const releaseLeaf = async (realFile) => {
-            if (leafIsDocked()) {
+        // it is still our popout. On save there is nothing left to show: the
+        // note is written to its file and the editor's tab is simply closed,
+        // whether it is still a popout or was dragged into the main window.
+        const releaseLeaf = async (realFile, closeAlways) => {
+            if (!closeAlways && leafIsDocked()) {
                 try { await leaf.openFile(realFile); } catch (e) {}
                 return;
             }
@@ -4608,7 +4891,13 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
 
         const tidyChrome = () => {
             try { chrome.remove(); } catch (e) {}
+            // A docked tab keeps its container, so the bar and the passage are
+            // taken out of it by hand: otherwise a saved note would leave them
+            // sitting above the real file in what is now an ordinary tab.
+            try { bar.remove(); } catch (e) {}
+            try { head.remove(); } catch (e) {}
             try { root.classList.remove(chromeClass); } catch (e) {}
+            try { if (closeWatch) { clearInterval(closeWatch); closeWatch = null; } } catch (e) {}
         };
 
         const finish = async (save) => {
@@ -4624,7 +4913,13 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
             try {
                 if (save) {
                     // Whatever is in the window is the note — even nothing.
-                    const body = editor ? editor.getValue() : await this.app.vault.read(draftFile);
+                    // Read from the leaf's current view: a docked tab has a
+                    // fresh view, and the editor captured at open time belongs
+                    // to the old one. Reading the stale handle saved an empty
+                    // note.
+                    const liveEd = (leaf.view && leaf.view.editor) || editor;
+                    const draftNow = this.app.vault.getAbstractFileByPath(draftPath) || draftFile;
+                    const body = liveEd ? liveEd.getValue() : await this.app.vault.read(draftNow);
                     // A list note's reference field is the heading's reference:
                     // what it says when the note is saved becomes the heading,
                     // unless it holds nothing that reads as a reference — then
@@ -4687,10 +4982,11 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
                             }
                         }
                     }
-                    // Close the popout, or dock it on the saved note. Either
-                    // way, take the draft away before the view can write it
-                    // back.
-                    await releaseLeaf(file);
+                    // Close the editor — the popout window, or a tab docked in
+                    // the main window — without opening the source file. The
+                    // note is already written; a tab left on the real note
+                    // would cover the passage the user is reading.
+                    await releaseLeaf(file, true);
                     await this.removeDraft(draftPath);
                     new Notice((editing ? "Changes saved: " : "Note added: ") + file.path);
                 } else {
@@ -4715,8 +5011,7 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
         // before CodeMirror's own binding and can stop it acting on the key.
         // Ctrl+Enter saves from anywhere in the window, text fields included,
         // so the fields count as part of the editor area for that purpose.
-        const editorArea = root;
-        doc.addEventListener("keydown", (ev) => {
+        keyHandler = (ev) => {
             // The tab shares the app window, so keys pressed anywhere else
             // in Obsidian must be left alone.
             if (!root.contains(ev.target)) return;
@@ -4728,18 +5023,34 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
             }
             if (ev.key !== "Enter") return;
             const withMod = (ev.ctrlKey || ev.metaKey) && !ev.shiftKey && !ev.altKey;
-            if (withMod && editorArea && ev.target && editorArea.contains(ev.target)) {
+            // Ctrl/Cmd+Enter files the note from anywhere in the editor — the
+            // text, the title, the passage field — so no other condition is
+            // needed beyond the key itself. (The old test named an
+            // `editorArea` that was never defined, so the key threw and the
+            // note was never saved.)
+            if (withMod) {
                 ev.preventDefault();
                 ev.stopPropagation();
                 finish(true);
             }
             // Every other Enter (and Shift+Enter) falls through as a newline.
-        }, true);
+        };
+        // Registered on the document the tab is in, and moved with it.
+        mountUI();
 
         // Closing the window counts as Cancel, so a stray X never leaves a
         // half-written note (or a draft) behind. A leaf's "unload" event is not
         // dependable for a popout, so the window is watched directly: its own
         // pagehide, and a poll for the view leaving the document.
+        // Is this leaf still open anywhere? A tab dragged into the main
+        // window is still a leaf; a tab closed is not.
+        const leafAlive = () => {
+            try {
+                let alive = false;
+                this.app.workspace.iterateAllLeaves((l) => { if (l === leaf) alive = true; });
+                return alive;
+            } catch (e) { return root.isConnected; }
+        };
         const discard = () => {
             if (finished) return;
             finished = true;
@@ -4752,33 +5063,101 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
                 .then(() => { new Notice(editing ? "Changes discarded." : "Note discarded."); this.refreshNoteDots(); })
                 .catch(() => {});
         };
+        // The window closing is NOT on its own the editor going away: dragging
+        // the tab into the main window closes the window the tab was born in.
+        // Treating pagehide as a discard threw the note away on that drag — the
+        // draft was deleted, so the docked leaf fell back to showing the whole
+        // file, the bar and its buttons were removed from the page, and
+        // `finished` left those buttons doing nothing afterwards. So the
+        // verdict waits a moment and is made on the leaf, not on the window: a
+        // tab that is still open somewhere has simply moved, and repair()
+        // re-hangs the editor in its new container.
+        let windowClosing = false;
+        const onWindowGone = () => {
+            if (windowClosing || finished) return;
+            windowClosing = true;
+            let tries = 0;
+            const settle = () => {
+                if (finished) return;
+                if (leafAlive()) {
+                    const r = (leaf.view && leaf.view.containerEl) || null;
+                    // Moved, and its container is in a live page: it is a tab
+                    // in another window now, and repair() owns it.
+                    if (r && r.isConnected) return;
+                    // The leaf survives but has not been re-hung yet; give the
+                    // move a moment to finish before calling it closed.
+                    if (tries++ < 8) { setTimeout(settle, 200); return; }
+                }
+                discard();
+            };
+            setTimeout(settle, 400);
+        };
         try {
             const win = doc.defaultView;
-            if (win) {
-                win.addEventListener("pagehide", discard);
-                win.addEventListener("beforeunload", discard);
+            // Only a popout window can close under us. An editor opened as a
+            // tab shares the main window, and the main window's pagehide is
+            // the app going away, not this note being abandoned.
+            if (win && win !== window) {
+                win.addEventListener("pagehide", onWindowGone);
+                win.addEventListener("beforeunload", onWindowGone);
             }
             // The poll covers the case the window API does not: the leaf being
             // closed or moved out from under the DOM. Fast enough that the
             // draft never lingers, cheap enough to ignore.
+            // Docking does not keep the DOM the editor was built in, and it can
+            // leave the new view pointing at the file the note lives in rather
+            // than at the draft — a list note then showed its whole file,
+            // neighbours and all, instead of the one segment being written.
+            // Both are corrected here: the painting is re-hung on the live
+            // container, and the view is put back on the draft in edit mode.
+            let repairing = false;
+            const repair = async () => {
+                if (finished || repairing) return;
+                const v = leaf.view;
+                if (!v) return;
+                const shown = v.file && v.file.path ? v.file.path : "";
+                if (shown && shown !== draftPath) {
+                    if (shown === path) {
+                        // The docking fallback: back to the fragment being
+                        // written, never the whole file.
+                        repairing = true;
+                        try { await leaf.openFile(draftFile); } catch (e) { /* gone */ }
+                        repairing = false;
+                        mountUI();
+                        return;
+                    }
+                    // Some other file was opened in this tab on purpose: the
+                    // editor is gone with it, so the note is abandoned rather
+                    // than saved over whatever is there now.
+                    discard();
+                    return;
+                }
+                try {
+                    if (v.getMode && v.getMode() !== "source" && v.setState) {
+                        repairing = true;
+                        const st = v.getState ? v.getState() : {};
+                        await v.setState(Object.assign({}, st, { file: draftPath, mode: "source", source: false }));
+                        repairing = false;
+                    }
+                } catch (e) { repairing = false; }
+                mountUI();
+                if (isFolderNote) { try { decorateFolderFields(); } catch (e) {} }
+            };
             closeWatch = setInterval(() => {
                 if (finished) { clearInterval(closeWatch); closeWatch = null; return; }
-                if (root.isConnected) return;
-                // The tab was moved rather than closed: docked, it is an
-                // ordinary tab now, and the note must not be thrown away
-                // behind the user's back.
-                clearInterval(closeWatch);
-                closeWatch = null;
-                // The tab is going away or the note is being docked: the bar's
-                // listener has nothing left to label.
-                if (noteChangeRef) { try { this.app.workspace.offref(noteChangeRef); } catch (e) {} noteChangeRef = null; }
-                if (barRefresher) { try { this._noteBarRefreshers.delete(barRefresher); } catch (e) {} barRefresher = null; }
-                if (!leafIsDocked()) discard();
-            }, 300);
+                if (!leafAlive()) {
+                    clearInterval(closeWatch);
+                    closeWatch = null;
+                    discard();
+                    return;
+                }
+                repair();
+            }, 250);
         } catch (e) { /* the buttons still work */ }
 
         // Fill the passage in behind the editor, which is usable immediately.
-        (async () => {
+        const fillPassage = async () => {
+            if (!showPassage) return;
             // A section with no verse has no passage to show.
             if (!(canons || []).length) {
                 if (head.isConnected) head.style.display = "none";
@@ -4790,7 +5169,27 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
             } catch (e) {
                 if (verseBox.isConnected) verseBox.textContent = "";
             }
-        })();
+        };
+        fillPassage();
+
+        // The setting is live: turning the passage off in the settings pane
+        // takes it out of an editor that is already open, and turning it back
+        // on hangs it in again and loads its verses. Nothing about the note
+        // changes either way.
+        const applyPassageSetting = () => {
+            if (finished) return false;
+            const want = this.noteShowPassageFor(path);
+            if (want === showPassage) return false;
+            showPassage = want;
+            if (!showPassage) {
+                try { head.remove(); } catch (e) { /* gone */ }
+            } else {
+                mountUI();
+                head.style.display = "";
+                fillPassage();
+            }
+            return true;
+        };
     }
 
     async removeDraft(path) {
@@ -5827,6 +6226,15 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
         if (!this.settings.listDefaultSources || typeof this.settings.listDefaultSources !== "object") {
             this.settings.listDefaultSources = {};
         }
+        if (!this.settings.noteOpenModes || typeof this.settings.noteOpenModes !== "object") {
+            this.settings.noteOpenModes = {};
+        }
+        if (!this.settings.listShowPassage || typeof this.settings.listShowPassage !== "object") {
+            this.settings.listShowPassage = {};
+        }
+        if (!this.settings.listCaretTargets || typeof this.settings.listCaretTargets !== "object") {
+            this.settings.listCaretTargets = {};
+        }
         // Old settings files may still carry useLocalStepServer; it is ignored.
         delete this.settings.useLocalStepServer;
         // openReferenceInNewTab meant "fresh tab", which is what
@@ -6018,6 +6426,9 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
             template: "",
             refPlacement: DEFAULT_REF_PLACEMENT,
             srcPlacement: DEFAULT_SRC_PLACEMENT,
+            openMode: DEFAULT_OPEN_MODE,
+            showPassage: true,
+            caretTarget: DEFAULT_CARET_TARGET,
         };
         return "";
     }
@@ -6051,6 +6462,7 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
         const plain = {
             refPlacement: DEFAULT_REF_PLACEMENT,
             srcPlacement: DEFAULT_SRC_PLACEMENT,
+            openMode: DEFAULT_OPEN_MODE,
             colour: plainColour,
             template: "",
         };
@@ -6065,6 +6477,7 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
             template: (hit && hit.template) || "",
             refPlacement: placementOf(hit && hit.refPlacement, DEFAULT_REF_PLACEMENT),
             srcPlacement: placementOf(hit && hit.srcPlacement, DEFAULT_SRC_PLACEMENT),
+            openMode: openModeOf(hit && hit.openMode),
         };
     }
 
@@ -6100,6 +6513,9 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
                 template: "",
                 refPlacement: DEFAULT_REF_PLACEMENT,
                 srcPlacement: DEFAULT_SRC_PLACEMENT,
+                openMode: openModeOf((this.settings.noteOpenModes || {})[base]),
+                showPassage: (this.settings.listShowPassage || {})[base] !== false,
+                caretTarget: caretTargetOf((this.settings.listCaretTargets || {})[base]),
             };
         }
         const hit = this.closestFolderSetting(path);
@@ -6111,7 +6527,27 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
             template: (hit && hit.template) || "",
             refPlacement: placementOf(hit && hit.refPlacement, DEFAULT_REF_PLACEMENT),
             srcPlacement: placementOf(hit && hit.srcPlacement, DEFAULT_SRC_PLACEMENT),
+            openMode: openModeOf(hit && hit.openMode),
+            showPassage: !hit || hit.showPassage !== false,
+            caretTarget: caretTargetOf(hit && hit.caretTarget),
         };
+    }
+
+    // Where the editor for the note at `filePath` should open. A list answers
+    // for itself (noteOpenModes, by basename); anything else takes its closest
+    // configured folder's choice.
+    noteOpenModeFor(filePath) {
+        return openModeOf(this.folderSettingsFor(filePath).openMode);
+    }
+
+    // Whether that note's editor shows the passage above the note.
+    noteShowPassageFor(filePath) {
+        return this.folderSettingsFor(filePath).showPassage !== false;
+    }
+
+    // Where that note's editor puts the caret when it opens.
+    noteCaretTargetFor(filePath) {
+        return caretTargetOf(this.folderSettingsFor(filePath).caretTarget);
     }
 
     // A renamed folder moves every configured folder underneath it, and the
@@ -8022,7 +8458,10 @@ class StepInterfaceDOM {
             // Siblings are bare {id, page}; an original entry is pushed as it
             // stands, because a crosslink carries a `range` the paint reads.
             const push = (id, page, whole) => {
-                const key = id + "|" + page;
+                // The range is part of the identity: one note can name several
+                // references (and a Wider References row names them itself),
+                // so two entries for the same bar differ only by range.
+                const key = id + "|" + page + "|" + ((whole && whole.range) || "");
                 if (seen.has(key)) return;
                 seen.add(key);
                 out.push(whole || { id: id, page: page });
@@ -8598,7 +9037,6 @@ class StepInterfaceObsidian {
         // is currently open. Set by openOverflowPopover; the row note lives in
         // that list's closure, not in this one.
         this._adjKillPinned = null;
-
         // Popover styling (header + body), theme-aware via Obsidian variables.
         {
             // Reuse the node if a previous load left one behind, but always
@@ -8810,7 +9248,12 @@ class StepInterfaceObsidian {
         // retired. "adj" keeps the list too, because the row note is its child
         // and its title bar is the stretched row.
         this._retirePins = (keep) => {
-            if (keep !== "note" && this._pinnedPop) {
+            // A pinned Wider References list lives in `_pinnedPop` as well as in
+            // `_ovfList`, so it must be recognised there: pinning one of its own
+            // rows keeps the list ("adj"), and disposing that slot blindly tore
+            // the popout down the moment a row was pinned. The list is retired
+            // through `closeAll` below, which knows it is a list.
+            if (keep !== "note" && this._pinnedPop && !this._pinnedPop.isOverflowList) {
                 try { dispose(this._pinnedPop); } catch (e) {}
             }
             if (keep !== "adj") {
@@ -8917,8 +9360,9 @@ class StepInterfaceObsidian {
             const push = (e) => {
                 if (!e || !e.id) return;
                 const page = e.page || "";
-                if (out.some(x => x.id === e.id && x.page === page)) return;
-                out.push({ id: e.id, page });
+                const range = e.range || "";
+                if (out.some(x => x.id === e.id && x.page === page && (x.range || "") === range)) return;
+                out.push(range ? { id: e.id, page, range } : { id: e.id, page });
             };
             // A Wider References row is a bar too, and it lives in host chrome,
             // so it is checked before the in-page test below.
@@ -9198,7 +9642,7 @@ class StepInterfaceObsidian {
             body.style.maxHeight = "45vh";
             body.style.overflow = "hidden";
 
-            const entry = { pop, id: hit.id, anchorEl, pinned: !!pinned, hide: null, body, page: hit.page || "", stackKey: hit.stackKey || null };
+            const entry = { pop, id: hit.id, anchorEl, pinned: !!pinned, hide: null, body, page: hit.page || "", stackKey: hit.stackKey || null, isOverflowList: true };
             if (pinned) { this._pinnedPop = entry; this._barPinned = true; }
             else this._hoverPop = entry;
             this._barWebview = webviewEl;
@@ -9407,6 +9851,7 @@ class StepInterfaceObsidian {
                 if (which === "pinned") this._adjPinned = null; else this._adjHover = null;
                 clearTimeout(ent.timer);
                 dispose(ent.note);
+                this._syncBarHold();
             };
             // Handed to the interface so a pin from anywhere else can retire
             // the note pinned out of one of these rows. A row note lives in
@@ -9764,7 +10209,9 @@ class StepInterfaceObsidian {
                     const t = ev.target;
                     if (t && t.closest && t.closest("a")) killAdj("hover");
                 });
-                row.addEventListener("mouseleave", () => { row.style.filter = ""; });
+                row.addEventListener("mouseleave", () => {
+                    row.style.filter = "";
+                });
                 row.addEventListener("click", async (ev) => {
                     // A link inside the row is a link, not a pin/unpin.
                     if (ev.target && ev.target.closest && ev.target.closest("a")) return;
@@ -10024,7 +10471,13 @@ class StepInterfaceObsidian {
 
             const entry = {
                 pop, id: hit.id, anchorEl, pinned: !!pinned, hide: null, body,
-                page: hit.page || "", stackKey: hit.stackKey || null
+                page: hit.page || "", stackKey: hit.stackKey || null,
+                // Where this note lives and which reference it is filed under,
+                // so a title bar outside this function — the stretched bar a
+                // Wider References row becomes — can edit and delete it without
+                // having to work them out again.
+                notePath: info.path || sourcePath,
+                canon: info.ownCanon || info.parentCanon || info.refRaw || ""
             };
 
             entry.goToNote = goToNote;
@@ -10087,7 +10540,8 @@ class StepInterfaceObsidian {
             header.style.top = "0";
             header.style.zIndex = "5";
             header.style.flex = "0 0 auto";
-            header.style.padding = pinned ? "8px 118px 6px 12px" : "8px 44px 6px 12px";
+            header.style.padding = (pinned && !adjacent) ? "8px 118px 6px 12px"
+                : adjacent ? "8px 12px 6px 12px" : "8px 44px 6px 12px";
             const titleEl = header.createDiv({ cls: "step-bar-popover-title" });
             // The title is the reference THIS bar is placed by, rendered from
             // that reference rather than from the link's own text. A note whose
@@ -10163,7 +10617,11 @@ class StepInterfaceObsidian {
                 svg.style.stroke = col;
                 svg.style.display = "block";
             };
-            if (pinned) {
+            // A note opened from a Wider References row carries no buttons of
+            // its own: every option it needs is on the stretched bar the row
+            // becomes, which is its title bar. Its header (kept only for a
+            // crosslink, which needs the note's own title) is then pure title.
+            if (pinned && !adjacent) {
                 // One factory for every header button: four of them now, all
                 // the same size, hover and icon sizing.
                 const mkBtn = (icon, label) => {
@@ -10336,6 +10794,10 @@ class StepInterfaceObsidian {
                 // pointermove with no button held ends it instead.
                 let drag = null;
                 let dragRaf = false;
+                // A note hanging off a Wider References row is not movable: the
+                // row's stretched bar and the note are one unit, and dragging
+                // the note off would leave its title bar behind on the list.
+                const canDrag = !adjacent;
                 const onDragMove = (ev) => {
                     if (!drag) return;
                     if (ev.pointerId !== undefined && drag.pid !== ev.pointerId) return;
@@ -10366,11 +10828,11 @@ class StepInterfaceObsidian {
                     window.removeEventListener("pointerup", onDragEnd, true);
                     window.removeEventListener("pointercancel", onDragEnd, true);
                 };
-                header.style.cursor = "move";
+                if (canDrag) header.style.cursor = "move";
                 header.style.touchAction = "none";
                 header.style.userSelect = "none";
                 const startDrag = (ev) => {
-                    if (drag) return;
+                    if (!canDrag || drag) return;
                     if (ev.button !== undefined && ev.button !== 0) return;
                     const t = ev.target;
                     if (t && t.closest && t.closest("button, a, .step-bar-popover-grip")) return;

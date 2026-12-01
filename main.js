@@ -9321,7 +9321,11 @@ class StepInterfaceDOM {
                 // each have one, and the first found belongs
                 // to the other passage).
                 laneEl: b,
-                el: b
+                el: b,
+                // Where the pointer was, in this page's own viewport. The
+                // host puts the popover in the half of the page the pointer
+                // is NOT in, so it never covers the text being read.
+                py: y
             };
         }
         return {
@@ -9343,7 +9347,11 @@ class StepInterfaceDOM {
             // True when this bar also stands in the grey
             // lane, so the host can widen it for hovers and
             // pins that never go through the list.
-            ovf: window.__stepInLane ? window.__stepInLane(b.dataset.note, b.__page || "") : false
+            ovf: window.__stepInLane ? window.__stepInLane(b.dataset.note, b.__page || "") : false,
+            // Where the pointer was, in this page's own viewport. The host
+            // places the popover in the half of the page the pointer is not
+            // in, so it never sits over the verses being read.
+            py: y
         };
     }
 
@@ -10111,6 +10119,30 @@ class StepInterfaceObsidian {
             this.openBarPopover(webviewEl, hit, true);
         };
 
+        // Which end of the page a bar popover hangs from. A box always pools
+        // in the half the pointer is NOT in: scanning bars in the top half of
+        // the passage puts the note at the bottom, and the other way round, so
+        // the note never covers the verses being read. The halves are the
+        // page's own (the webview's), not the window's.
+        //
+        // Called again whenever the box's height settles, because a bottom-
+        // anchored box has to be measured from its lower edge up.
+        this._placeBarVert = (body, box, hit) => {
+            if (!body || !body.isConnected || !box || !box.height) return;
+            // A box the reader has dragged is theirs: leave it exactly there.
+            if (body.dataset.stepUserMoved) return;
+            const py = hit && typeof hit.py === "number" ? hit.py : null;
+            if (py == null) return;
+            const margin = 8;
+            const h = body.offsetHeight || 0;
+            const atBottom = py < box.height / 2;
+            body.dataset.stepVsSide = atBottom ? "bottom" : "top";
+            const top = atBottom
+                ? Math.max(box.top, box.top + box.height - margin - h)
+                : box.top + margin;
+            body.style.top = Math.round(top) + "px";
+        };
+
         // The overflow lane's popover: a scrollable list of title bars, one per
         // note that reaches outside the page. Clicking one opens that note
         // exactly as clicking its own bar would.
@@ -10313,6 +10345,7 @@ class StepInterfaceObsidian {
                 body.style.left = r.left + "px";
                 body.style.top = r.top + "px";
                 listDrag = { x: ev.clientX, y: ev.clientY, pid: ev.pointerId };
+                body.dataset.stepUserMoved = "1";
                 this._barDragging = true;
                 clearTimeout(this._barOpenTimer);
                 clearTimeout(this._hoverCloseTimer);
@@ -10747,6 +10780,12 @@ class StepInterfaceObsidian {
                     killAdj("hover");
                     await makeAdj(id, row, true);
                 });
+            });
+            // Rows are in place, so the list has its height: hang it from the
+            // end of the page away from the pointer.
+            this._placeBarVert(body, box, hit);
+            requestAnimationFrame(() => {
+                try { this._placeBarVert(body, box, hit); } catch (e) {}
             });
         };
 
@@ -11298,7 +11337,13 @@ class StepInterfaceObsidian {
                 grip.addEventListener("pointermove", (ev) => {
                     if (!vresize) return;
                     body.dataset.stepUserH = "1";
-                    body.style.height = Math.max(80, vresize.h + ev.clientY - vresize.sy) + "px";
+                    const h = Math.max(80, vresize.h + ev.clientY - vresize.sy);
+                    body.style.height = h + "px";
+                    // A box hung from the bottom of the page grows upwards, or
+                    // its lower edge would walk off the page as it is resized.
+                    if (body.dataset.stepVsSide === "bottom" && !body.dataset.stepUserMoved) {
+                        body.style.top = Math.round(Math.max(box.top, box.top + box.height - 8 - h)) + "px";
+                    }
                 });
                 const endV = () => { vresize = null; };
                 grip.addEventListener("pointerup", endV);
@@ -11369,6 +11414,8 @@ class StepInterfaceObsidian {
                     body.style.transform = "none";
                     body.style.left = r.left + "px";
                     body.style.top = r.top + "px";
+                    // Where the reader put it is where it stays.
+                    body.dataset.stepUserMoved = "1";
                     drag = { sx: ev.clientX, sy: ev.clientY, l: r.left, t: r.top, pid: ev.pointerId, moved: false };
                     // Stop hover handling for the duration of the drag.
                     this._barDragging = true;
@@ -11489,11 +11536,16 @@ class StepInterfaceObsidian {
                 body.style.overflowY = "hidden";
             };
             fitHeight();
+            // The box has its height now, so its end of the page can be
+            // chosen: bottom when the pointer came from the top half, top when
+            // it came from the bottom half.
+            if (!adjacent) this._placeBarVert(body, box, hit);
             // Re-measure once layout has settled, in case the initial pass ran
             // before the width resolved (that produced the over-tall boxes).
             requestAnimationFrame(() => requestAnimationFrame(() => {
                 try {
                     fitHeight();
+                    if (!adjacent) this._placeBarVert(body, box, hit);
                     if (pinned && !collapsedPopover) body.style.height = fittedH + "px";
                     if (mentions.length) scrollToMention(0);
                 } catch (e) {}
@@ -11505,6 +11557,7 @@ class StepInterfaceObsidian {
                 try {
                     if (!body.isConnected) return;
                     fitHeight();
+                    if (!adjacent) this._placeBarVert(body, box, hit);
                     if (pinned && !collapsedPopover) body.style.height = fittedH + "px";
                     if (mentions.length) scrollToMention(0);
                 } catch (e) {}

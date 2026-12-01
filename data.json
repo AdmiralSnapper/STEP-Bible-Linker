@@ -9,8 +9,13 @@
     "ESV"
   ],
   "typedColours": {
-    "Sermons": "#ac4906",
-    "Day of the LORD": "#d0cb3e"
+    "Sermons": "#a74301",
+    "Day of the LORD": "#323552",
+    "Messiah": "#ff2e2e",
+    "Paraphrases": "#24abff",
+    "Trinity": "#ffffff",
+    "Notebook": "#c05761",
+    "Comments": "#c05761"
   },
   "listDefaultSources": {
     "Day of the LORD": "",
@@ -22,26 +27,28 @@
   "listShowPassage": {
     "Sermons": false
   },
-  "listCaretTargets": {},
+  "listCaretTargets": {
+    "Paraphrases": "text"
+  },
   "noteTypesFolder": "Second Brain/Bible",
   "folderSettings": {
     "Second Brain/Atoms": {
       "mainPassage": false,
-      "colour": "#226b37",
+      "colour": "#b0a387",
       "template": "",
       "srcPlacement": "footnote",
-      "showPassage": true
-    },
-    "Second Brain/Bible/Test Folder": {
-      "mainPassage": false,
-      "colour": "#17758f",
-      "template": "",
-      "refPlacement": "bottom",
-      "srcPlacement": "none"
+      "showPassage": true,
+      "caretTarget": "text",
+      "openMode": "tab",
+      "refPlacement": "top"
     }
   },
   "popoutVisiblePassages": true,
   "alwaysOpenNewStepTab": false,
+  "lastAddDest": {
+    "kind": "list",
+    "path": "Second Brain/Bible/Day of the LORD.md"
+  },
   "noteLinesColour": "#226b37",
   "autoSyncOnNavigation": false,
   "autoCloseSearchPanel": false,

@@ -51,6 +51,10 @@ const DEFAULT_SETTINGS = {
     // Always open a searched reference in a fresh tab. Turned off, an open
     // STEP pane is reused instead.
     alwaysOpenNewStepTab: false,
+    // The destination picked last in the Add note tab, re-selected when that
+    // tab is next opened. { kind: "folder"|"list"|"listNew", path } — path is
+    // the folder or the list file; a list's *new note* row has no path.
+    lastAddDest: null,
 };
 // Ink for text placed on a coloured bar: pure black or pure white, whichever
 // the bar can carry better. A list colour is user-chosen, so it may be light.
@@ -1810,9 +1814,17 @@ class StepBibleLinkerSettingTab extends PluginSettingTab {
         // line. Its settings hang below in a panel the gear opens, one control
         // per line and indented, so the panel reads as belonging to the row
         // above it rather than as another row on the page.
-        if (!document.getElementById("step-linker-settings-style")) {
-            const style = document.createElement("style");
-            style.id = "step-linker-settings-style";
+        // Refreshed on every display, not created once. The element outlives
+        // a plugin reload (it lives in document.head, not in the plugin), so
+        // guarding on its id let a session keep the rules from whichever
+        // version of the plugin first opened the settings tab.
+        {
+            let style = document.getElementById("step-linker-settings-style");
+            if (!style) {
+                style = document.createElement("style");
+                style.id = "step-linker-settings-style";
+                document.head.appendChild(style);
+            }
             style.textContent = [
                 ".step-row-panel {",
                 "  margin: 0 0 10px 0;",
@@ -1841,31 +1853,36 @@ class StepBibleLinkerSettingTab extends PluginSettingTab {
                 ".step-row-panel .checkbox-container {",
                 "  margin-left: auto;",
                 "}",
-                // A folder's name is a whole path, and a theme that lets a
-                // setting-item wrap pushes the row's buttons onto a line of
-                // their own. Keep the row on one line like a list row: the
-                // name takes what room is left and truncates, the buttons keep
-                // their place beside the title.
-                ".step-folder-row {",
+                // A folder's name is a whole path. Left to a theme that lets
+                // a setting-item wrap, the name cannot shrink, so the button
+                // group drops onto a line of its own beneath the title — the
+                // one thing a list row (short name) never shows. Pin the row
+                // to a single line and let the name give up the room instead,
+                // so folders look exactly like lists.
+                ".setting-item.step-folder-row {",
+                "  display: flex;",
+                "  flex-direction: row;",
                 "  flex-wrap: nowrap;",
                 "  align-items: center;",
+                "  justify-content: space-between;",
                 "}",
-                ".step-folder-row .setting-item-info {",
-                "  min-width: 0;",
+                ".setting-item.step-folder-row .setting-item-info {",
                 "  flex: 1 1 auto;",
+                "  min-width: 0;",
                 "}",
-                ".step-folder-row .setting-item-name {",
+                // The name sits inside the info block, not beside it.
+                ".setting-item.step-folder-row .setting-item-name {",
                 "  overflow: hidden;",
                 "  text-overflow: ellipsis;",
                 "  white-space: nowrap;",
                 "}",
-                ".step-folder-row .setting-item-control {",
-                "  gap: 6px;",
+                ".setting-item.step-folder-row .setting-item-control {",
                 "  flex: 0 0 auto;",
                 "  flex-wrap: nowrap;",
+                "  gap: 6px;",
+                "  margin-left: 12px;",
                 "}",
             ].join("\n");
-            document.head.appendChild(style);
         }
 
         containerEl.createEl("h2", { text: "STEP Bible Linker Settings" });
@@ -1880,10 +1897,14 @@ class StepBibleLinkerSettingTab extends PluginSettingTab {
                     .onChange(async (value) => {
                         this.plugin.settings.noteTypesFolder = value.trim();
                         await this.plugin.saveSettings();
+                        // Which files are lists is decided by this folder, so
+                        // every bar, dot and open editor changes with it.
+                        this.plugin.refreshNoteDots();
                     });
                 new FolderSuggest(this.app, text.inputEl, async (path) => {
                     this.plugin.settings.noteTypesFolder = path;
                     await this.plugin.saveSettings();
+                    this.plugin.refreshNoteDots();
                     this.display(); // re-render so the visible value matches what was saved
                 });
             });
@@ -1914,6 +1935,11 @@ class StepBibleLinkerSettingTab extends PluginSettingTab {
         const listFiles = listFolderPath
             ? this.app.vault.getMarkdownFiles()
                 .filter(f => f.parent && f.parent.path === listFolderPath)
+                // A draft lives in its note's own folder while it is being
+                // edited, so a list's draft sits in the lists folder. It is not
+                // a list, its note is being written, and it may vanish at any
+                // moment: never offer it as one.
+                .filter(f => !isDraftFilePath(f.path))
                 .sort((a, b) => a.basename.localeCompare(b.basename))
             : [];
         const listPalette = ["#c05761", "#5b8c5a", "#b8860b", "#7f5fbf", "#2e86ab", "#c97b2d"];
@@ -2424,6 +2450,19 @@ class StepBibleSearchModal extends Modal {
         return local.length !== currentLocal.length || local.some((v, i) => v !== currentLocal[i]);
     }
 
+    // The place picked last is where the next note goes by default. A folder
+    // is remembered by its path, a list by its file; the "new note" row has
+    // neither, so it is remembered by kind alone. Nothing is written unless it
+    // actually changed.
+    rememberAddDest(dest) {
+        if (!dest) return;
+        const last = { kind: dest.kind, path: dest.file || dest.path || "" };
+        const before = JSON.stringify(this.plugin.settings.lastAddDest || null);
+        if (JSON.stringify(last) === before) return;
+        this.plugin.settings.lastAddDest = last;
+        this.plugin.saveSettings();
+    }
+
     // File a note for whatever reference is in the box, then hand the note
     // itself to a popout window so the text is written in Obsidian's own
     // editor: links, embeds and hover all behave normally there. The note is
@@ -2455,6 +2494,7 @@ class StepBibleSearchModal extends Modal {
         try {
             const path = await this.plugin.addNote(canons, dest, "", { track, ensureLink: true, allowUnanchored: true });
             if (!path) return;
+            this.rememberAddDest(dest);
             this._changesCommitted = true;
             this.close();
             await this.plugin.openNoteEditorPopout({
@@ -2913,27 +2953,20 @@ class StepBibleSearchModal extends Modal {
             destTitle.style.fontWeight = "bold";
             destTitle.style.color = "var(--text-muted)";
 
-            // A plain <select> cannot show a colour swatch and clips long
-            // names, so the destinations are drawn as a scrollable list: one
-            // row per place, its bar colour as a dot on the left.
-            const destList = destSection.createEl("div");
-            destList.className = "step-dest-list";
-            destList.style.cssText =
-                "display:flex;flex-direction:column;gap:2px;max-height:168px;overflow-y:auto;" +
-                "border:1px solid var(--background-modifier-border);border-radius:4px;" +
-                "background:var(--background-secondary);padding:4px;";
-
             const opts = [];
             Object.keys(this.plugin.settings.folderSettings || {}).sort()
-                .forEach(p => opts.push({ kind: "folder", path: p, label: p }));
+                .forEach(p => opts.push({ kind: "folder", path: p, key: "folder:" + p, label: p }));
             const listFolder = this.plugin.normaliseFolderPath(this.plugin.settings.noteTypesFolder);
             if (listFolder) {
                 this.app.vault.getMarkdownFiles()
                     .filter(f => isListNotePath(f.path, listFolder) && !isDraftFilePath(f.path))
                     .sort((a, b) => a.path.localeCompare(b.path))
-                    .forEach(f => opts.push({ kind: "list", file: f.path, label: `List: ${f.basename}` }));
-                opts.push({ kind: "list", file: null, label: "List: new note" });
+                    .forEach(f => opts.push({ kind: "list", file: f.path, key: "list:" + f.path, label: `List: ${f.basename}` }));
+                opts.push({ kind: "list", file: null, key: "listNew", label: "List: new note" });
             }
+            // A plain <select> cannot show a colour swatch and clips long
+            // names, so the destinations are drawn as a scrollable list: one
+            // row per place, its bar colour as a dot on the left.
             if (!opts.length) {
                 const none = destSection.createEl("div", {
                     text: "No folders are set up yet. Add one in settings first."
@@ -2942,28 +2975,100 @@ class StepBibleSearchModal extends Modal {
                 none.style.color = "var(--text-error)";
                 this._dest = null;
             } else {
+                // The search box narrows the list, so it sits above it: the
+                // control that changes what you see comes before what you see.
+                // Only the name is matched: the "List: " in front of a list's
+                // row is punctuation, not part of the name, so typing "list"
+                // matches nothing rather than everything.
+                const search = destSection.createEl("input", { type: "text" });
+                search.className = "step-dest-search";
+                search.placeholder = "Search lists and folders";
+                search.style.cssText =
+                    "width:100%;box-sizing:border-box;padding:6px 8px;font-size:13px;" +
+                    "border:1px solid var(--background-modifier-border);border-radius:4px;" +
+                    "color:var(--text-normal);";
+                search.setAttribute("aria-label", "Search lists and folders");
+
+                const destList = destSection.createEl("div");
+                destList.className = "step-dest-list";
+                destList.style.cssText =
+                    "display:flex;flex-direction:column;gap:2px;max-height:168px;overflow-y:auto;" +
+                    "border:1px solid var(--background-modifier-border);border-radius:4px;" +
+                    "background:var(--background-secondary);padding:4px;";
+
                 const rows = [];
-                const selectRow = (i) => {
+                // Each row's swatch colour, kept beside the row so the list can
+                // be re-asserted without having to resolve a colour again.
+                const rowColours = [];
+                let visible = opts.slice();
+                // The last place the user actually had chosen. A query that
+                // matches nothing clears the choice; keeping this lets the
+                // choice come back when the query is cleared, instead of the
+                // first row quietly taking its place.
+                let lastChosen = -1;
+
+                // The box opens holding the current choice's name, so the tab
+                // reads "filing into Sermons" rather than opening blank. It
+                // keeps following the choice until the user types; from the
+                // first keystroke it is a query instead, and the choice no
+                // longer rewrites it.
+                let prefilled = true;
+                // What a row is called without its kind in front of it.
+                const nameOf = (o) => String((o && o.label) || "").replace(/^\s*List:\s*/i, "");
+                const showChoice = () => {
+                    if (!prefilled) return;
+                    search.value = nameOf(this._dest);
+                    search.style.color = "var(--text-muted)";
+                };
+                // Cleared on the first thing the user does to the field, so the
+                // first character of a query is never appended to the name.
+                const clearPrefill = () => {
+                    if (!prefilled) return;
+                    prefilled = false;
+                    search.value = "";
+                    search.style.color = "var(--text-normal)";
+                };
+
+                // `remember` is false when the choice was made for the user (a
+                // filter falling back to the first match, restoring last time's
+                // place): only a place the user actually picked, or actually
+                // filed a note into, is remembered.
+                const selectRow = (i, remember = true) => {
                     this._dest = opts[i] || null;
+                    if (i >= 0) lastChosen = i;
                     rows.forEach((r, j) => {
                         const on = j === i;
                         r.style.background = on ? "var(--background-modifier-hover)" : "transparent";
                         r.style.fontWeight = on ? "600" : "400";
                     });
+                    if (remember) this.rememberAddDest(this._dest);
+                    showChoice();
                 };
                 opts.forEach((o, i) => {
                     const row = destList.createEl("div");
                     row.className = "step-dest-row";
+                    // `display` is set important, not just inline: if a theme
+                    // forces the row back to a block, its children fall back
+                    // to inline and a bare span swatch collapses to nothing.
                     row.style.cssText =
-                        "display:flex;align-items:center;gap:8px;padding:5px 7px;" +
+                        "align-items:center;padding:5px 7px;" +
                         "border-radius:4px;cursor:pointer;min-width:0;";
+                    row.style.setProperty("display", "flex", "important");
                     // Wraps rather than truncates: the whole name stays legible
                     // however long the folder or list is.
                     const dot = row.createEl("span");
                     dot.className = "step-dest-dot";
+                    const colour = this.plugin.destColour(o);
+                    rowColours.push(colour);
+                    // The swatch carries its own size and spacing rather than
+                    // hoping the row is laid out as a flex box: as an inline
+                    // block it paints wherever it lands. The hairline keeps a
+                    // very dark colour visible against the dark list.
                     dot.style.cssText =
-                        "flex:0 0 auto;width:10px;height:10px;border-radius:50%;" +
-                        "background:" + this.plugin.destColour(o) + ";";
+                        "display:inline-block;flex:0 0 auto;width:10px;height:10px;" +
+                        "border-radius:50%;margin-right:8px;vertical-align:middle;" +
+                        "box-shadow:0 0 0 1px rgba(127,127,127,0.45);" +
+                        "background-color:" + colour + ";";
                     const label = row.createEl("span");
                     label.className = "step-dest-label";
                     label.setText(o.label);
@@ -2974,7 +3079,76 @@ class StepBibleSearchModal extends Modal {
                     row.addEventListener("click", () => { selectRow(i); input.focus(); });
                     rows.push(row);
                 });
-                selectRow(0);
+
+                const applyFilter = () => {
+                    // Every swatch is re-asserted from the colour it was built
+                    // with, so narrowing the list never leaves a row without
+                    // its own colour.
+                    rows.forEach((r, i) => {
+                        const dot = r.querySelector(".step-dest-dot");
+                        if (dot) dot.style.backgroundColor = rowColours[i];
+                    });
+                    // While the box still holds the choice's name it is a
+                    // label, not a query, so the list stays whole.
+                    const q = prefilled ? "" : (search.value || "").trim().toLowerCase();
+                    visible = [];
+                    opts.forEach((o, i) => {
+                        const hit = !q || nameOf(o).toLowerCase().includes(q);
+                        rows[i].style.setProperty("display", hit ? "flex" : "none", "important");
+                        if (hit) visible.push(i);
+                    });
+                    // The chosen row may have just been filtered out. Keep the
+                    // choice only while it is still on screen; otherwise fall to
+                    // the first match, so a note is never filed somewhere the
+                    // user can no longer see.
+                    const chosen = this._dest ? opts.indexOf(this._dest) : lastChosen;
+                    if (!visible.length) {
+                        this._dest = null;
+                        rows.forEach(r => { r.style.background = "transparent"; r.style.fontWeight = "400"; });
+                        return;
+                    }
+                    selectRow(visible.includes(chosen) ? chosen : visible[0], false);
+                };
+                search.addEventListener("input", applyFilter);
+                // The name in the box is not a query: the first keystroke (or
+                // paste, or delete) clears it before the character lands.
+                search.addEventListener("keydown", (ev) => {
+                    if (!prefilled) return;
+                    const printable = ev.key && ev.key.length === 1
+                        && !ev.ctrlKey && !ev.metaKey && !ev.altKey;
+                    if (printable || ev.key === "Backspace" || ev.key === "Delete") clearPrefill();
+                });
+                search.addEventListener("paste", clearPrefill);
+                // Enter in the box files the note, as Enter anywhere else does.
+                search.addEventListener("keydown", (ev) => {
+                    if (ev.key !== "Enter") return;
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    this._submitAdd(input);
+                });
+                this._destSearch = search;
+
+                // Where the tab key lands after the reference, rather than in
+                // whichever control the layout happens to put next.
+                input.addEventListener("keydown", (ev) => {
+                    if (ev.key !== "Tab" || ev.shiftKey || ev.altKey || ev.ctrlKey || ev.metaKey) return;
+                    ev.preventDefault();
+                    search.focus();
+                    search.select();
+                });
+
+                // Start on the place chosen last time, if it still exists.
+                const last = this.plugin.settings.lastAddDest;
+                let startAt = 0;
+                if (last && typeof last === "object") {
+                    const wantKey = last.kind === "folder"
+                        ? "folder:" + last.path
+                        // A list with no file is the "new note" row.
+                        : (last.kind === "listNew" || !last.path) ? "listNew" : "list:" + last.path;
+                    const at = opts.findIndex(o => o.key === wantKey);
+                    if (at >= 0) startAt = at;
+                }
+                selectRow(startAt, false);
             }
         }
 
@@ -3179,7 +3353,7 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
         // Load settings and add settings tab
         await this.loadSettings();
         this.sweepDraftFiles();
-        this.addSettingTab(new StepBibleLinkerSettingTab(this.app, this));
+        this.addSettingTab(this._settingsTab = new StepBibleLinkerSettingTab(this.app, this));
 
         // DETECT AND LINK INPUT REF AT CURSOR 
         //============================================================================
@@ -3398,12 +3572,19 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
             if (f && f.extension === "md") {
                 this.forgetNoteText(f.path);
                 this.scheduleNoteDotsRefresh();
+                // A new list file belongs in the settings tab at once, and a
+                // draft does not: the rows are rebuilt from the vault, so the
+                // fresh file appears and a draft never does.
+                this.refreshSettingsRows();
             }
         }));
         this.registerEvent(this.app.vault.on("delete", (f) => {
             if (f && f.extension === "md") {
                 this.forgetNoteText(f.path);
                 this.scheduleNoteDotsRefresh();
+                // A deleted list must leave the settings tab, not linger there
+                // as a row for a file that no longer exists.
+                this.refreshSettingsRows();
             }
         }));
         this.registerEvent(this.app.vault.on("rename", (f, oldPath) => {
@@ -3411,6 +3592,7 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
                 if (oldPath) this.forgetNoteText(oldPath);
                 this.forgetNoteText(f.path);
                 this.scheduleNoteDotsRefresh();
+                this.refreshSettingsRows();
                 return;
             }
             // A folder: keep configured folders pointing at the new path.
@@ -4342,8 +4524,15 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
         // the bar (folderSettingsFor(path).colour, else the plain note
         // colour) and the same one the Add note tab paints its destination
         // dot with. Bars are drawn solid, so this is solid too.
-        const barColour = this.folderSettingsFor(path).colour ||
-            FALLBACK_BAR_COLOUR;
+        //
+        // The colour is a variable on the editor's root, not a value baked
+        // into every style string. A list or folder colour changed in the
+        // settings pane then repaints an open editor by updating two
+        // properties, with nothing rebuilt and no text touched.
+        const BAR_BG = "var(--step-bar-colour)";
+        const BAR_INK = "var(--step-bar-ink)";
+        const BAR_INK_SOFT = "color-mix(in srgb, var(--step-bar-ink) 35%, transparent)";
+        const currentBarColour = () => this.folderSettingsFor(path).colour || FALLBACK_BAR_COLOUR;
 
         const head = doc.createElement("div");
         // The passage's verses are optional: where this note's list or folder
@@ -4411,19 +4600,19 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
         const bar = doc.createElement("div");
         bar.style.cssText = "flex:0 0 auto;display:flex;align-items:center;gap:8px;" +
             "padding:8px 10px;box-sizing:border-box;margin:8px 10px 0;" +
-            "border-radius:4px;background:" + barColour + ";color:" + barInk(barColour) + ";";
+            "border-radius:4px;background:" + BAR_BG + ";color:" + BAR_INK + ";";
         // The fields share the bar's colour rather than punching a black hole
         // in it. Their ink is read off the bar, like the hint's, so the text
         // stays legible when a list colour is light.
         const fieldStyle = "min-width:0;box-sizing:border-box;padding:6px 8px;" +
-            "font:inherit;font-size:12.5px;color:" + barInk(barColour) + ";" +
-            "background:" + barColour + ";" +
-            "border:1px solid " + barInk(barColour) + "59;border-radius:4px;" +
+            "font:inherit;font-size:12.5px;color:" + BAR_INK + ";" +
+            "background:" + BAR_BG + ";" +
+            "border:1px solid " + BAR_INK_SOFT + ";border-radius:4px;" +
             "outline:none;";
         // Placeholders are hex-inked so they follow the same rule.
         const fieldStyleEl = doc.createElement("style");
         fieldStyleEl.textContent = "." + chromeClass + " input.step-note-field::placeholder{color:" +
-            barInk(barColour) + ";opacity:0.6;}";
+            BAR_INK + ";opacity:0.6;}";
         const titleInput = doc.createElement("input");
         titleInput.type = "text";
         titleInput.placeholder = "Title";
@@ -4553,7 +4742,7 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
         // Two symbols rather than words: discard and save.
         const iconBtnStyle = "flex:0 0 auto;display:flex;align-items:center;justify-content:center;" +
             "width:28px;height:28px;padding:0;cursor:pointer;border-radius:4px;" +
-            "border:1px solid transparent;background:transparent;color:" + barInk(barColour) + ";";
+            "border:1px solid transparent;background:transparent;color:" + BAR_INK + ";";
         const cancelBtn = doc.createElement("button");
         cancelBtn.type = "button";
         cancelBtn.title = "Cancel";
@@ -4574,7 +4763,7 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
         const hintEl = doc.createElement("span");
         hintEl.textContent = "ctrl + enter to save";
         hintEl.style.cssText = "flex:0 0 auto;margin-left:2px;white-space:nowrap;font-size:11px;" +
-            "letter-spacing:0.01em;opacity:0.85;user-select:none;color:" + barInk(barColour) + ";";
+            "letter-spacing:0.01em;opacity:0.85;user-select:none;color:" + BAR_INK + ";";
         bar.appendChild(hintEl);
         doc.head.appendChild(fieldStyleEl);
 
@@ -4600,6 +4789,28 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
         const currentRoot = () => {
             try { return (leaf.view && leaf.view.containerEl) || root; } catch (e) { return root; }
         };
+        // Paint the bar's two variables onto the container the editor lives in
+        // now. A docked tab is a new container, so this runs on every mount as
+        // well as on a settings change.
+        let paintedColour = null;
+        const paintColour = (el) => {
+            const target = el || currentRoot();
+            if (!target || !target.style) return;
+            const hex = currentBarColour();
+            paintedColour = hex;
+            target.style.setProperty("--step-bar-colour", hex);
+            target.style.setProperty("--step-bar-ink", barInk(hex));
+        };
+        // A list's or folder's colour changed under an open editor. Only the
+        // variables move: the bar, its fields, its buttons, the hints and the
+        // passage/source tints all read them, so the window recolours in
+        // place and the draft keeps its text and its caret.
+        const recolour = () => {
+            if (finished) return false;
+            if (currentBarColour() === paintedColour) return false;
+            paintColour(currentRoot());
+            return true;
+        };
         const mountUI = () => {
             if (finished) return;
             const r = currentRoot();
@@ -4612,6 +4823,7 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
             root = r;
             if (c) content = c;
             r.classList.add(chromeClass);
+            paintColour(r);
             r.style.display = "flex";
             r.style.flexDirection = "column";
             r.style.height = "100%";
@@ -4688,19 +4900,14 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
         // either way round: in the text, or in the bar's fields.
         let decorateFolderFields = () => {};
         if (isFolderNote) {
-            const tint = (hex, a) => {
-                const m = String(hex || "").trim().match(/^#?([0-9a-f]{6}|[0-9a-f]{3})$/i);
-                if (!m) return "rgba(128,128,128," + a + ")";
-                let h = m[1];
-                if (h.length === 3) h = h.split("").map((c) => c + c).join("");
-                const n = parseInt(h, 16);
-                return "rgba(" + ((n >> 16) & 255) + "," + ((n >> 8) & 255) + "," + (n & 255) + "," + a + ")";
-            };
             const tintEl = doc.createElement("style");
             tintStyleEl = tintEl;
+            // Both tints read the bar's variable rather than a colour copied
+            // into the rule, so a recoloured bar carries its text marks with
+            // it. color-mix is the same alpha the hex tint used to write out.
             tintEl.textContent =
-                ".step-note-ref-mark{background:" + tint(barColour, 0.16) + ";" +
-                "border-radius:2px;box-shadow:inset 0 -2px 0 " + tint(barColour, 0.55) + ";" +
+                ".step-note-ref-mark{background:color-mix(in srgb, " + BAR_BG + " 16%, transparent);" +
+                "border-radius:2px;box-shadow:inset 0 -2px 0 color-mix(in srgb, " + BAR_BG + " 55%, transparent);" +
                 "-webkit-box-decoration-break:clone;box-decoration-break:clone;}" +
                 ".step-note-src-mark{background:rgba(130,130,130,0.18);" +
                 "border-radius:2px;box-shadow:inset 0 -2px 0 rgba(130,130,130,0.45);" +
@@ -4740,11 +4947,11 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
         // the passage is shown or hidden in an open editor the moment the
         // toggle is flipped there.
         if (!barRefresher) {
-            barRefresher = () => { applyPassageSetting(); };
+            barRefresher = () => { recolour(); applyPassageSetting(); };
             try { this._noteBarRefreshers.add(barRefresher); } catch (e) { barRefresher = null; }
         } else {
             const folderRefresher = barRefresher;
-            barRefresher = () => { applyPassageSetting(); folderRefresher(); };
+            barRefresher = () => { recolour(); applyPassageSetting(); folderRefresher(); };
             try {
                 this._noteBarRefreshers.delete(folderRefresher);
                 this._noteBarRefreshers.add(barRefresher);
@@ -5510,6 +5717,39 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
             if (this._noteDotsFreshPaths) this._noteDotsFreshPaths.add(path);
         }
         this._noteDotsCache = null;
+    }
+
+    // The settings tab lists the vault's lists, so a file created, deleted or
+    // renamed while it is open leaves a row that names a file that is no
+    // longer there (or hides one that is). Rebuild it, but never under the
+    // user's hands: typing in a field of that pane is left alone, and the
+    // rebuild waits until the pane is not the one being used.
+    refreshSettingsRows() {
+        if (this._settingsRowsTimer) clearTimeout(this._settingsRowsTimer);
+        const attempts = this._settingsRowsTries || 0;
+        this._settingsRowsTimer = setTimeout(() => {
+            this._settingsRowsTimer = null;
+            const tab = this._settingsTab;
+            const el = tab && tab.containerEl;
+            if (!el || !el.isConnected) { this._settingsRowsTries = 0; return; }
+            const doc = el.ownerDocument || document;
+            const active = doc.activeElement;
+            if (active && active !== doc.body && el.contains(active)) {
+                // Mid-edit: wait rather than pull the caret out of the field.
+                const tag = String(active.tagName || "").toLowerCase();
+                // Give up after a dozen tries so a long typing session cannot
+                // keep a timer alive forever; the next vault change reschedules.
+                if (tag === "input" || tag === "textarea" || tag === "select") {
+                    if (attempts < 12) {
+                        this._settingsRowsTries = attempts + 1;
+                        this.refreshSettingsRows();
+                    }
+                    return;
+                }
+            }
+            this._settingsRowsTries = 0;
+            try { tab.display(); } catch (e) { /* settings closed meanwhile */ }
+        }, 250);
     }
 
     // A saved note changes exactly one file, so the derived map is dropped and

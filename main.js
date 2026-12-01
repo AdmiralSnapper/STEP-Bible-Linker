@@ -55,6 +55,9 @@ const DEFAULT_SETTINGS = {
     // tab is next opened. { kind: "folder"|"list"|"listNew", path } — path is
     // the folder or the list file; a list's *new note* row has no path.
     lastAddDest: null,
+    // The note the reader was last in, so the drag-to-pick-a-range bar in STEP
+    // can wear the colour of the note they last worked on.
+    lastNotePath: "",
 };
 // Ink for text placed on a coloured bar: pure black or pure white, whichever
 // the bar can carry better. A list colour is user-chosen, so it may be light.
@@ -2432,6 +2435,7 @@ class StepBibleSearchModal extends Modal {
         // Canonical references carried over from the STEP page's chip.
         this.refs = Array.isArray(refs) ? refs.slice() : null;
         this._dest = null;
+        this._destSearch = null;
         this._isSubmitting = false;
         this._changesCommitted = false;
 
@@ -2562,6 +2566,7 @@ class StepBibleSearchModal extends Modal {
 
     onOpen() {
         const { contentEl } = this;
+        if (this._stopAddFocus) this._stopAddFocus();
         contentEl.empty();
 
         contentEl.style.display = "flex";
@@ -2961,8 +2966,8 @@ class StepBibleSearchModal extends Modal {
                 this.app.vault.getMarkdownFiles()
                     .filter(f => isListNotePath(f.path, listFolder) && !isDraftFilePath(f.path))
                     .sort((a, b) => a.path.localeCompare(b.path))
-                    .forEach(f => opts.push({ kind: "list", file: f.path, key: "list:" + f.path, label: `List: ${f.basename}` }));
-                opts.push({ kind: "list", file: null, key: "listNew", label: "List: new note" });
+                    .forEach(f => opts.push({ kind: "list", file: f.path, key: "list:" + f.path, label: f.basename }));
+                opts.push({ kind: "list", file: null, key: "listNew", label: "New note" });
             }
             // A plain <select> cannot show a colour swatch and clips long
             // names, so the destinations are drawn as a scrollable list: one
@@ -2977,9 +2982,9 @@ class StepBibleSearchModal extends Modal {
             } else {
                 // The search box narrows the list, so it sits above it: the
                 // control that changes what you see comes before what you see.
-                // Only the name is matched: the "List: " in front of a list's
-                // row is punctuation, not part of the name, so typing "list"
-                // matches nothing rather than everything.
+                // Rows show the name alone — no "List: " in front of a list,
+                // which would push every list name out of line with the folders
+                // and have to be read past on every one of them.
                 const search = destSection.createEl("input", { type: "text" });
                 search.className = "step-dest-search";
                 search.placeholder = "Search lists and folders";
@@ -3013,7 +3018,9 @@ class StepBibleSearchModal extends Modal {
                 // first keystroke it is a query instead, and the choice no
                 // longer rewrites it.
                 let prefilled = true;
-                // What a row is called without its kind in front of it.
+                // What a row is called without its kind in front of it. The
+                // prefix is no longer drawn, but stripping it costs nothing and
+                // keeps a stored label of the old shape reading correctly.
                 const nameOf = (o) => String((o && o.label) || "").replace(/^\s*List:\s*/i, "");
                 const showChoice = () => {
                     if (!prefilled) return;
@@ -3275,10 +3282,62 @@ class StepBibleSearchModal extends Modal {
         };
 
         input.addEventListener("keydown", this._keydownHandler);
-        input.focus();
+        // In the add tab the first thing to do is say where the note goes, so
+        // the caret starts in the destination box — including when the tab was
+        // opened by dragging a range, where it holds the place chosen last
+        // time, selected, ready to be typed over.
+        //
+        // Focusing once is not enough. Obsidian focuses the modal's own
+        // container as it opens, and an Add tab opened by a drag is released
+        // inside the STEP webview, which then takes focus back — both after
+        // onOpen has run. So the focus is asserted for a while instead of once,
+        // and yields the instant the user takes over: a keystroke, a click, or
+        // the caret landing in another field of the tab all stop it, so a
+        // focus() never pulls the caret out from under the user.
+        this._stopAddFocus = null;
+        const focusDestSearch = () => {
+            const box = this._destSearch;
+            if (!isAdd || !box || !box.isConnected) return false;
+            const active = document.activeElement;
+            if (active && active !== contentEl && contentEl.contains(active)) return false;
+            try { box.focus(); box.select(); } catch (e) { /* nothing to focus */ }
+            return document.activeElement === box;
+        };
+        if (isAdd && this._destSearch) {
+            const stop = () => {
+                if (this._stopAddFocus !== stop) return;
+                clearInterval(timer);
+                document.removeEventListener("keydown", userTook, true);
+                document.removeEventListener("pointerdown", userTook, true);
+                this._stopAddFocus = null;
+            };
+            const userTook = (ev) => {
+                // A press inside the destination control is still ours to
+                // focus; anything else means the user is busy elsewhere.
+                const t = ev.target;
+                if (t && t.closest && t.closest(".step-dest-search, .step-dest-list")) return;
+                stop();
+            };
+            focusDestSearch();
+            const started = Date.now();
+            const timer = setInterval(() => {
+                // Success is not a reason to stop: a steal may come later. The
+                // run ends when the box is gone, the time is up, or the user
+                // has taken over (the listeners below).
+                if (!this._destSearch || !this._destSearch.isConnected) { stop(); return; }
+                if (Date.now() - started > 1500) { stop(); return; }
+                focusDestSearch();
+            }, 40);
+            document.addEventListener("keydown", userTook, true);
+            document.addEventListener("pointerdown", userTook, true);
+            this._stopAddFocus = stop;
+        } else {
+            input.focus();
+        }
     }
 
     onClose() {
+        if (this._stopAddFocus) this._stopAddFocus();
         if (!this._changesCommitted && this.hasAnyDraftChanges()) {
             new Notice("Changes not committed");
         }
@@ -4354,6 +4413,7 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
     async openNoteEditorPopout({ path, undo, canons, mode, sectionTitle, sectionIndex }) {
         const file = this.app.vault.getAbstractFileByPath(path);
         if (!file) { new Notice("The note could not be opened."); return; }
+        this.rememberLastNote(path);
         // Editing an existing note writes over its text; adding one starts
         // from an empty draft. Only the notice differs.
         const editing = mode === "edit";
@@ -5502,6 +5562,16 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
             return `${book1} ${chap1}:${verse1}-${chap2}`;
         }
 
+        // CROSS-BOOK VERSE RANGE: both ends name a book of their own. A
+        // passage panel can run past the end of a book, so dragging a range
+        // across that seam has to read as two named ends rather than fall
+        // back to a canonical string.
+        if (book1 !== book2 && chap1 && chap2) {
+            const end1 = verse1 ? `${book1} ${chap1}:${verse1}` : `${book1} ${chap1}`;
+            const end2 = verse2 ? `${book2} ${chap2}:${verse2}` : `${book2} ${chap2}`;
+            return `${end1}-${end2}`;
+        }
+
         return urlRef;
     }
     urlRef_queryRef(urlRef) {
@@ -5816,6 +5886,24 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
     refreshNoteBars() {
         for (const fn of Array.from(this._noteBarRefreshers || [])) {
             try { fn(); } catch (e) { console.error("STEP Plugin: note bar refresh failed:", e); }
+        }
+        // A colour change is one of the things that brings us here, and the
+        // drag bar in the page wears the last note's colour.
+        this.pushLastNoteColour();
+    }
+
+    // Hand every open STEP page the colour the next dragged range will wear.
+    // The page only stores it until a drag starts, so this is cheap.
+    pushLastNoteColour() {
+        const colour = this.lastNoteColour();
+        let leaves = [];
+        try { leaves = this.app.workspace.getLeavesOfType("webviewer") || []; } catch (e) { return; }
+        for (const leaf of leaves) {
+            const wv = leaf && leaf.view && leaf.view.webview;
+            if (!wv || typeof wv.executeJavaScript !== "function") continue;
+            Promise.resolve(
+                wv.executeJavaScript(`window.__stepLastNoteColour = ${JSON.stringify(colour)};`)
+            ).catch(() => { });
         }
     }
 
@@ -6381,7 +6469,8 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
                 `window.__stepTypedData = ${JSON.stringify(this._noteDotsCache.typedData || { colourOf: {}, contentOf: {}, outlineOf: {} })};` +
                 `window.__stepNoteBounds = ${JSON.stringify(this._noteDotsCache.bounds || {})};` +
                 `window.__stepBookOrder = ${JSON.stringify(BibleInformation.getBookOrder())};` +
-                `window.__stepBarColour = ${JSON.stringify(FALLBACK_BAR_COLOUR)};`);
+                `window.__stepBarColour = ${JSON.stringify(FALLBACK_BAR_COLOUR)};` +
+                `window.__stepLastNoteColour = ${JSON.stringify(this.lastNoteColour())};`);
 
             // 4b. Hand the page its DOM layer. StepInterfaceDOM is authored as
             // a real class at the bottom of this file and shipped across the
@@ -6680,6 +6769,29 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
 
     // The deepest configured ancestor folder of a note path, or null.
     // Deepest wins: a note in "A/B/C" takes A/B/C's settings over A/B's.
+    // The colour a new note made by the STEP drag gesture wears: the colour of
+    // the note the reader was last in. Falls back to the place the Add tab
+    // remembers when no note has been opened yet, then to the plain colour.
+    lastNoteColour() {
+        const p = String(this.settings.lastNotePath || "");
+        if (p) {
+            const s = this.folderSettingsFor(p);
+            if (s && s.colour) return s.colour;
+        }
+        if (this.settings.lastAddDest) return this.destColour(this.settings.lastAddDest);
+        return FALLBACK_BAR_COLOUR;
+    }
+
+    // Opened notes are remembered here, so the drag bar can be drawn in the
+    // colour of the note just worked on rather than a colour of its own.
+    rememberLastNote(filePath) {
+        const p = String(filePath || "");
+        if (!p || this.settings.lastNotePath === p) return;
+        this.settings.lastNotePath = p;
+        this.saveSettings();
+        this.pushLastNoteColour();
+    }
+
     // The bar colour a destination would give a new note, so the Add tab can
     // show it beside the folder's name before anything is written.
     destColour(dest) {
@@ -7655,6 +7767,7 @@ class StepInterfaceDOM {
         try {
             this.installAliases();
             this.installHoverHooks();
+            this.installDragSelect();
             this.installObserver();
 
             if (window.__stepDotObserver) window.__stepDotObserver.disconnect();
@@ -7904,12 +8017,12 @@ class StepInterfaceDOM {
                 ".step-note-bar[data-group-lit='1'][data-cross='1'] { width: 7px; }",
                 // The crosslinks written in the note that bar belongs to, so
                 // the reader can see which links are attached to it. The
-                // hollow outline stays: the fill sits inside it. The fill
-                // colour is chosen against the surface the bar is drawn on
-                // (--step-fill, set per bar on light-up), so a dark passage
-                // gets an almost-white fill and a light one a dark fill.
+                // hollow outline stays: the fill sits inside it. A light
+                // transparent grey, in both themes: enough to read as "this
+                // link belongs to the note that is lit", faint enough to stay
+                // behind the words it sits beside.
                 ".step-note-bar[data-cross='1'][data-fill='1'] {",
-                "  background: var(--step-fill, rgba(130,130,130,0.35)) !important;",
+                "  background: rgba(130,130,130,0.28) !important;",
                 "  opacity: 1;",
                 "}",
                 // A lane widened because a sibling reference of the lit note
@@ -7948,6 +8061,20 @@ class StepInterfaceDOM {
                 "  white-space: pre-line; max-width: 480px;",
                 "  padding: 8px 12px; line-height: 1.5;",
                 "  max-height: 50vh; overflow: hidden;",
+                "}",
+                // A range being dragged: the bar travels from the press to
+                // the pointer, and the verses it passes wear a wash of the
+                // same colour (the last note's), so the range reads as the
+                // note it is about to become.
+                // No transition on top/height: the bar is anchored to the
+                // text, so a scroll moves it every frame and a eased move
+                // would trail the words it points at.
+                "#step-linker-drag-bar {",
+                "  transition: opacity 0.12s ease;",
+                "}",
+                ".verse.step-drag-lit {",
+                "  background-color: color-mix(in srgb, var(--step-drag-colour, " + (window.__stepLastNoteColour || window.__stepBarColour || "#17758f") + ") 18%, transparent) !important;",
+                "  border-radius: 3px;",
                 "}"
             ].join("\n");
             document.head.appendChild(style);
@@ -8576,6 +8703,229 @@ class StepInterfaceDOM {
         this._paintLit();
     }
 
+    // Drag to pick a range.
+    //
+    // Press in the text and pull down: a bar travels from where the press
+    // was to where the pointer is, the verses the pull passes are lit, and
+    // letting go opens the Add note tab on that range. The bar wears the
+    // colour of the last note the reader was in, so it reads as the note it
+    // is about to become.
+    //
+    // A press that never travels is not a drag and is left entirely alone,
+    // so clicking a link, reading a popover and dragging sideways to select
+    // text all behave exactly as they did before.
+    installDragSelect() {
+        if (window.__stepDragSelectBound) return;
+        window.__stepDragSelectBound = true;
+
+        const MIN_TRAVEL = 6;
+        let drag = null;
+
+        const rectOf = (el) => {
+            try { return el && el.getBoundingClientRect ? el.getBoundingClientRect() : null; }
+            catch (e) { return null; }
+        };
+
+        // Index of the verse at y, or the nearest one when y falls between
+        // two. -1 when the panel has no measurable verse at all.
+        const verseAt = (panel, y) => {
+            let inside = -1, nearest = -1, nearestD = Infinity;
+            (panel.verses || []).forEach((v, i) => {
+                const r = rectOf(v && v.verse);
+                if (!r || r.height <= 0) return;
+                if (y >= r.top && y <= r.bottom) { if (inside < 0) inside = i; return; }
+                const d = y < r.top ? r.top - y : y - r.bottom;
+                if (d < nearestD) { nearestD = d; nearest = i; }
+            });
+            return inside >= 0 ? inside : nearest;
+        };
+
+        // A point in the text rather than on the screen: which verse, and how
+        // far down it. A screen y goes stale the instant the page scrolls
+        // under it, which is what left the bar behind when the reader scrolled
+        // mid-drag; a (verse, fraction) pair moves with the words.
+        const anchorAt = (panel, y) => {
+            const i = verseAt(panel, y);
+            if (i < 0) return null;
+            const r = rectOf(panel.verses[i] && panel.verses[i].verse);
+            if (!r || r.height <= 0) return { i: i, f: 0 };
+            return { i: i, f: Math.max(0, Math.min(1, (y - r.top) / r.height)) };
+        };
+        // Where that anchor sits on screen right now, or null if its verse has
+        // no measurable box any more (the page was re-rendered under us).
+        const anchorY = (panel, a) => {
+            if (!a) return null;
+            const r = rectOf((panel.verses[a.i] || {}).verse);
+            if (!r || r.height <= 0) return null;
+            return r.top + a.f * r.height;
+        };
+
+        // The passage panel under the press. A page can show two columns;
+        // the drag belongs to the one it started in.
+        const panelAt = (x, y) => {
+            let fallback = null;
+            for (const p of (window.__stepPanels || [])) {
+                const r = rectOf(p && p.cont);
+                if (!r || y < r.top || y > r.bottom) continue;
+                if (x >= r.left && x <= r.right) return p;
+                if (!fallback) fallback = p;
+            }
+            return fallback;
+        };
+
+        const barEl = () => {
+            let bar = document.getElementById("step-linker-drag-bar");
+            if (!bar) {
+                bar = document.createElement("div");
+                bar.id = "step-linker-drag-bar";
+                bar.style.cssText = "position:fixed;width:4px;border-radius:2px;"
+                    + "pointer-events:none;z-index:2147483645;opacity:0.85;";
+                document.body.appendChild(bar);
+            }
+            return bar;
+        };
+
+        const clearLit = (d) => {
+            (d.lit || []).forEach(it => {
+                try { it.el.classList.remove("step-drag-lit"); } catch (e) { }
+            });
+            d.lit = [];
+        };
+
+        const paint = (d) => {
+            // The start stays on the verse it was put on. The end is the text
+            // under the pointer read now, not where the pointer was when the
+            // drag began; so when a scroll moves the text under a held
+            // pointer, the range follows the words rather than the screen.
+            const e = d.lastY == null ? null : anchorAt(d.panel, d.lastY);
+            if (e) d.end = e;
+            clearLit(d);
+            const ya = anchorY(d.panel, d.start);
+            const yb = anchorY(d.panel, d.end);
+            if (ya == null || yb == null) return;
+            const a = d.start.i, b = d.end.i;
+            if (a >= 0 && b >= 0) {
+                // In canonical order: each panel's verses were sorted before
+                // its bars were measured, so an index range is a reference
+                // range.
+                for (let i = Math.min(a, b); i <= Math.max(a, b); i++) {
+                    const v = d.panel.verses[i];
+                    if (!v || !v.verse || !v.canon) continue;
+                    v.verse.classList.add("step-drag-lit");
+                    d.lit.push({ el: v.verse, canon: v.canon });
+                }
+            }
+            const bar = barEl();
+            const from = Math.min(ya, yb), to = Math.max(ya, yb);
+            bar.style.left = (Math.round(d.x0) - 12) + "px";
+            bar.style.top = Math.round(from) + "px";
+            bar.style.height = Math.max(2, Math.round(to - from)) + "px";
+        };
+
+        // Put the page back exactly as it was found.
+        const clear = (d) => {
+            clearLit(d);
+            const bar = document.getElementById("step-linker-drag-bar");
+            if (bar) bar.remove();
+            document.body.style.userSelect = "";
+            try { document.body.style.webkitUserSelect = ""; } catch (e) { }
+            document.documentElement.style.removeProperty("--step-drag-colour");
+            window.__stepDragging = false;
+        };
+
+        const release = (d) => {
+            const first = d.lit && d.lit[0];
+            const last = d.lit && d.lit[d.lit.length - 1];
+            const range = (first && last)
+                ? (first.canon === last.canon ? first.canon : first.canon + "-" + last.canon)
+                : "";
+            clear(d);
+            if (!range) return;
+            // The same message the page's own chip sends: one path into the
+            // Add note tab, so the range arrives the way a selection does.
+            try {
+                console.log("__STEPBLADDNOTE2__" + JSON.stringify({ refs: [range], range: range }));
+            } catch (e) { }
+        };
+
+        // Things that own their own press: the note bars in the gutter, the
+        // Add note chip, and any form field.
+        const ownsPress = (t) => {
+            if (!t || !t.closest) return false;
+            if (t.closest("#step-linker-drag-bar, #step-linker-addnote, .step-note-bar")) return true;
+            if (t.closest("input, textarea, select, [contenteditable='true']")) return true;
+            return false;
+        };
+
+        document.addEventListener("pointerdown", (ev) => {
+            if (ev.button !== 0 || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+            if (ownsPress(ev.target)) return;
+            const panel = panelAt(ev.clientX, ev.clientY);
+            if (!panel || !panel.verses || !panel.verses.length) return;
+            if (verseAt(panel, ev.clientY) < 0) return;
+            drag = {
+                x0: ev.clientX, lastY: ev.clientY, pressY: ev.clientY,
+                start: anchorAt(panel, ev.clientY), end: null,
+                panel: panel, lit: [], started: false
+            };
+            drag.end = drag.start;
+        }, true);
+
+        document.addEventListener("pointermove", (ev) => {
+            const d = drag;
+            if (!d) return;
+            if (!d.started) {
+                const dy = Math.abs(ev.clientY - d.pressY);
+                const dx = Math.abs(ev.clientX - d.x0);
+                // Down (or up) more than sideways: a pull through the text.
+                // A sideways drag stays a text selection.
+                if (dy < MIN_TRAVEL || dy <= dx) return;
+                d.started = true;
+                window.__stepDragging = true;
+                // The browser began a selection on the press; this gesture
+                // replaces it, so drop it rather than leave half a highlight.
+                try { window.getSelection().removeAllRanges(); } catch (e) { }
+                document.body.style.userSelect = "none";
+                try { document.body.style.webkitUserSelect = "none"; } catch (e) { }
+                d.colour = window.__stepLastNoteColour || window.__stepBarColour || "#17758f";
+                document.documentElement.style.setProperty("--step-drag-colour", d.colour);
+                const bar = barEl();
+                bar.style.background = d.colour;
+            }
+            if (ev.cancelable) ev.preventDefault();
+            d.lastY = ev.clientY;
+            paint(d);
+        }, true);
+
+        // Held down over a scrolling page: the words move under the pointer, so
+        // the end anchor is re-read from the pointer's current position and the
+        // bar redrawn against the new geometry. Capturing is what catches the
+        // passage pane's own scroll container, not just the window — those
+        // scroll events never bubble.
+        document.addEventListener("scroll", () => {
+            if (!drag || !drag.started) return;
+            paint(drag);
+        }, true);
+
+        const finish = () => {
+            const d = drag;
+            drag = null;
+            if (!d) return;
+            if (!d.started) return; // a press, not a drag: not ours to end
+            release(d);
+        };
+        document.addEventListener("pointerup", finish, true);
+        document.addEventListener("pointercancel", finish, true);
+
+        // Escape abandons the range and lights nothing.
+        document.addEventListener("keydown", (ev) => {
+            if (!drag || !drag.started) return;
+            if (ev.key !== "Escape") return;
+            clear(drag);
+            drag = null;
+        }, true);
+    }
+
     // The page's own light: a plain note bar under the pointer. Held apart
     // from the host's list and merged at paint time, so hovering one bar
     // never clears a pinned note's underline (or a hovered link's wash).
@@ -8775,71 +9125,6 @@ class StepInterfaceDOM {
         window.__stepHl = { els: allEls, bars: [], page: "" };
     }
 
-    // The fill for a hollow crosslink bar, chosen against the surface the bar is
-    // actually drawn on. A dark passage background takes an almost-white fill; a
-    // light one takes a dark fill. The bar's own container is usually transparent
-    // (a pane sitting above the theme's paper), so the walk climbs to the first
-    // painted ancestor and composites the layers it passes, alpha and all.
-    _surfaceFill(el) {
-        const lin = (c) => {
-            c = c / 255;
-            return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
-        };
-        const parse = (s) => {
-            const m = String(s || "").match(/rgba?\(([^)]+)\)/);
-            if (!m) return null;
-            const p = m[1].split(/[\s,\/]+/).filter(Boolean).map(Number);
-            if (p.length < 3 || p.slice(0, 3).some(n => !isFinite(n))) return null;
-            const a = p.length > 3 && isFinite(p[3]) ? p[3] : 1;
-            return { r: p[0], g: p[1], b: p[2], a: Math.max(0, Math.min(1, a)) };
-        };
-        // A translucent layer `t` laid over `b`.
-        const over = (t, b) => {
-            const a = t.a + b.a * (1 - t.a);
-            if (a <= 0) return { r: 0, g: 0, b: 0, a: 0 };
-            return {
-                r: (t.r * t.a + b.r * b.a * (1 - t.a)) / a,
-                g: (t.g * t.a + b.g * b.a * (1 - t.a)) / a,
-                b: (t.b * t.a + b.b * b.a * (1 - t.a)) / a,
-                a: a,
-            };
-        };
-        let acc = { r: 0, g: 0, b: 0, a: 0 };
-        for (let n = el; n && n.nodeType === 1; n = n.parentElement) {
-            const c = parse(getComputedStyle(n).backgroundColor);
-            if (!c || c.a === 0) continue;
-            acc = over(c, acc);
-            if (acc.a >= 0.999) break;
-        }
-        // Whatever alpha is left still sits on the theme's paper. Obsidian marks
-        // it on the body; anything else is treated as light.
-        if (acc.a < 0.999) {
-            const dark = !!(document.body && document.body.classList.contains("theme-dark"));
-            const paper = dark ? { r: 30, g: 30, b: 30, a: 1 } : { r: 255, g: 255, b: 255, a: 1 };
-            acc = over(acc, paper);
-        }
-        const L = 0.2126 * lin(acc.r) + 0.7152 * lin(acc.g) + 0.0722 * lin(acc.b);
-        return L < 0.45 ? "rgba(250,250,250,0.92)" : "rgba(25,25,25,0.55)";
-    }
-    // The surface cannot change under a bar between two frames, but a theme switch
-    // changes every bar at once. Half a second keeps the walk off the hover path
-    // without leaving a stale fill on screen after a light/dark toggle.
-    _surfaceFillCached(el) {
-        try {
-            const now = Date.now();
-            // Per instance: a survivor of a remount must not inherit measurements
-            // taken against a container that has since been rebuilt.
-            const cache = this.__fillCache || (this.__fillCache = new WeakMap());
-            const hit = cache.get(el);
-            if (hit && now - hit.t < 500) return hit.v;
-            const v = this._surfaceFill(el);
-            cache.set(el, { t: now, v: v });
-            return v;
-        } catch (e) {
-            return "rgba(130,130,130,0.35)";
-        }
-    }
-
     // Bars of one note or segment move together. A note with several anchored
     // references draws several bars, and hovering any of them — or a crosslink
     // written in that note — should read as one note: all of its bars widen,
@@ -8883,11 +9168,10 @@ class StepInterfaceDOM {
             if (on && !isCross) b.setAttribute("data-group-lit", "1");
             // Crosslinks in the group take the fill — including the hovered
             // one, so hovering a crosslink shows its siblings as well. The
-            // fill is read off the surface this bar sits on, at the moment
-            // it lights, so it is right in either theme.
+            // fill is one light transparent grey in every theme, so it never
+            // shouts: a strong fill read as a second bar rather than a hint.
             if (on && isCross) {
                 b.setAttribute("data-fill", "1");
-                b.style.setProperty("--step-fill", this._surfaceFillCached(b.parentElement || b));
             }
         });
 
@@ -9076,6 +9360,9 @@ class StepInterfaceDOM {
         window.__stepBarHoverHook = true;
         let lastHover = null;
         document.addEventListener("mousemove", (e) => {
+            // A range drag owns the pointer: no bar may arm, widen or report
+            // while the reader is pulling a selection down the text.
+            if (window.__stepDragging) return;
             const hit = window.__stepBarAt
                 ? window.__stepBarAt(e.clientX, e.clientY) : null;
             // Widening is armed here, from the same hit that is reported to

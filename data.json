@@ -10,12 +10,11 @@
   ],
   "typedColours": {
     "Sermons": "#a74301",
-    "Day of the LORD": "#323552",
+    "Day of the LORD": "#d3ce3c",
     "Messiah": "#ff2e2e",
-    "Paraphrases": "#24abff",
     "Trinity": "#ffffff",
-    "Notebook": "#c05761",
-    "Comments": "#c05761"
+    "Notes": "#2a514a",
+    "Big Idea & Takeaway": "#4f3026"
   },
   "listDefaultSources": {
     "Day of the LORD": "",
@@ -25,16 +24,24 @@
     "Sermons": "tab"
   },
   "listShowPassage": {
-    "Sermons": false
+    "Sermons": false,
+    "Big Idea": false,
+    "Notes": false,
+    "Big Idea & Takeaway": false
   },
   "listCaretTargets": {
-    "Paraphrases": "text"
+    "Big Idea": "text",
+    "Day of the LORD": "text",
+    "Messiah": "text",
+    "Notes": "text",
+    "Trinity": "text",
+    "Big Idea & Takeaway": "text"
   },
   "noteTypesFolder": "Second Brain/Bible",
   "folderSettings": {
     "Second Brain/Atoms": {
       "mainPassage": false,
-      "colour": "#b0a387",
+      "colour": "#206027",
       "template": "",
       "srcPlacement": "footnote",
       "showPassage": true,
@@ -49,6 +56,7 @@
     "kind": "list",
     "path": "Second Brain/Bible/Day of the LORD.md"
   },
+  "lastNotePath": "Second Brain/Atoms/God's Righteous Judgement (Rom 2.12).md",
   "noteLinesColour": "#226b37",
   "autoSyncOnNavigation": false,
   "autoCloseSearchPanel": false,
@@ -64,5 +72,5 @@
     "ESV"
   ],
   "lastSyncedServerMode": true,
-  "searchModalSettingsOpen": false
+  "searchModalSettingsOpen": true
 }

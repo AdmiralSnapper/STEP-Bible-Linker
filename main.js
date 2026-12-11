@@ -38,13 +38,21 @@ const DEFAULT_SETTINGS = {
     // Where the caret starts when a list's note editor opens: "title",
     // "ref", "source" or "text". Keyed by basename; absent means the title.
     listCaretTargets: {},
+    // Whether a list shows crosslinks that sit entirely inside the section's
+    // own passage. Keyed by basename; an absent entry means shown. Turned
+    // off, a reference written inside the section that is already covered by
+    // its heading draws no crosslink bar: the section's own bar already spans
+    // those verses.
+    listScopedCrosslinks: {},
     noteTypesFolder: "",
     // Per-folder settings for ordinary notes, keyed by vault folder path.
     // A note takes the settings of its closest configured ancestor folder.
     // Each entry: { colour, template, refPlacement, srcPlacement, openMode,
-    // showPassage, caretTarget } — where notes in the folder keep their
-    // passage and their source, where their editor opens ("popout" or
-    // "tab"), whether it shows the passage, and where its caret starts.
+    // showPassage, caretTarget, showScopedCrosslinks } — where notes in the
+    // folder keep their passage and their source, where their editor opens
+    // ("popout" or "tab"), whether it shows the passage, where its caret
+    // starts, and whether references already covered by the note's own
+    // passage still draw a crosslink bar.
     folderSettings: {},
     // Skip the text popout when the verses are already on the STEP page.
     popoutVisiblePassages: true,
@@ -1317,6 +1325,82 @@ function folderMainRefs(text, settings) {
     return refsInLine(lines[idx]);
 }
 
+// A canonical reference key ("Genesis.1.3", "Genesis.1.3-Genesis.1.10",
+// "Numbers.22", "Numbers.22-24") as the ordered span of verses it covers.
+// A book-only side runs to the end of that book and a chapter-only side to the
+// end of that chapter, so two references are compared by the verses they
+// actually stand for. Books are compared by their order in the canon, not by
+// name. Returns null when the key cannot be read.
+function canonSpanOf(key) {
+    const text = String(key == null ? "" : key).trim();
+    if (!text) return null;
+    const [left, rightRaw] = text.split("-").map(s => s.trim());
+    if (!left) return null;
+    // Canonical book names carry no spaces ("1Peter"), the canon list does.
+    const order = BibleInformation.getBookOrder();
+    const bookAt = (name) => {
+        const bare = String(name || "").replace(/\s+/g, "");
+        const i = order.findIndex(b => b.replace(/\s+/g, "") === bare);
+        return i < 0 ? -1 : i;
+    };
+    const read = (part) => {
+        const [book, chap, verse] = String(part || "").split(".");
+        const bi = bookAt(book);
+        if (bi < 0) return null;
+        return {
+            bi,
+            ch: chap === undefined || chap === "" ? null : parseInt(chap, 10),
+            vs: verse === undefined || verse === "" ? null : parseInt(verse, 10),
+        };
+    };
+    const start = read(left);
+    if (!start) return null;
+    // An abbreviated right side inherits what the left side leaves out, the
+    // same way the note parser reads it: "Numbers.22-24" is a chapter range
+    // (the left side names no verse), "Genesis.1.1-1.3" is a verse range in the
+    // left side's chapter.
+    let end = start;
+    if (rightRaw) {
+        let right = read(rightRaw);
+        if (!right) {
+            const leftParts = left.split(".");
+            const patch = rightRaw.includes(".")
+                ? [leftParts[0], rightRaw].join(".")
+                : (leftParts.length >= 3
+                    ? [leftParts[0], leftParts[1], rightRaw].join(".")
+                    : [leftParts[0], rightRaw].join("."));
+            right = read(patch);
+        }
+        if (right) end = right;
+    }
+    // A side with no chapter covers its whole book; with no verse, its whole
+    // chapter. The end of a range takes the widest reading of itself.
+    const maxChap = (bi) => BibleInformation.getMaxChapter(order[bi]) || 0;
+    const maxVerse = (bi, ch) => BibleInformation.getMaxVerse(order[bi], ch) || 0;
+    const from = [
+        start.bi,
+        start.ch == null ? 1 : start.ch,
+        start.vs == null ? 1 : start.vs,
+    ];
+    const to = [
+        end.bi,
+        end.ch == null ? maxChap(end.bi) : end.ch,
+        end.vs == null ? maxVerse(end.bi, end.ch == null ? maxChap(end.bi) : end.ch) : end.vs,
+    ];
+    return { from, to };
+}
+
+// Whether the reference `sub` lies entirely inside `main` — the verses it
+// names, no further. Used to decide whether a crosslink says anything the
+// section's own bar does not already span.
+function canonContains(main, sub) {
+    const a = canonSpanOf(main);
+    const b = canonSpanOf(sub);
+    if (!a || !b) return false;
+    const cmp = (x, y) => (x[0] - y[0]) || (x[1] - y[1]) || (x[2] - y[2]);
+    return cmp(b.from, a.from) >= 0 && cmp(b.to, a.to) <= 0;
+}
+
 // The source a folder note states: a bare link on the note's line, after the
 // reference on a shared line, or inside the first footnote. Nothing labels it,
 // so prose is left alone.
@@ -2018,6 +2102,7 @@ class StepBibleLinkerSettingTab extends PluginSettingTab {
                         if (this.plugin.settings.noteOpenModes) delete this.plugin.settings.noteOpenModes[name];
                         if (this.plugin.settings.listShowPassage) delete this.plugin.settings.listShowPassage[name];
                         if (this.plugin.settings.listCaretTargets) delete this.plugin.settings.listCaretTargets[name];
+                        if (this.plugin.settings.listScopedCrosslinks) delete this.plugin.settings.listScopedCrosslinks[name];
                         await this.plugin.saveSettings();
                         this.plugin.refreshNoteDots();
                         this.display();
@@ -2049,6 +2134,22 @@ class StepBibleLinkerSettingTab extends PluginSettingTab {
                         else this.plugin.settings.listShowPassage[name] = false;
                         await this.plugin.saveSettings();
                         this.plugin.refreshNoteBars();
+                    }));
+
+            new Setting(listPanel)
+                .setName("Display scoped crosslinks")
+                .setDesc("Show references written in a section that its own passage already covers.")
+                .addToggle(toggle => toggle
+                    .setValue((this.plugin.settings.listScopedCrosslinks || {})[name] !== false)
+                    .onChange(async (value) => {
+                        if (!this.plugin.settings.listScopedCrosslinks) this.plugin.settings.listScopedCrosslinks = {};
+                        if (value) delete this.plugin.settings.listScopedCrosslinks[name];
+                        else this.plugin.settings.listScopedCrosslinks[name] = false;
+                        await this.plugin.saveSettings();
+                        // The crosslink bars are drawn by the page scan, not by
+                        // the open note editors: this is a change to what the
+                        // passage shows, so the scan has to run again.
+                        this.plugin.refreshNoteDots();
                     }));
 
             new Setting(listPanel)
@@ -2211,6 +2312,19 @@ class StepBibleLinkerSettingTab extends PluginSettingTab {
                         fs.showPassage = value;
                         await this.plugin.saveSettings();
                         this.plugin.refreshNoteBars();
+                    }));
+
+            new Setting(folderPanel)
+                .setName("Display scoped crosslinks")
+                .setDesc("Show references in a note that the note's own passage already covers.")
+                .addToggle(toggle => toggle
+                    .setValue(fs.showScopedCrosslinks !== false)
+                    .onChange(async (value) => {
+                        fs.showScopedCrosslinks = value;
+                        await this.plugin.saveSettings();
+                        // The crosslink bars come from the page scan, so the
+                        // passage is rebuilt rather than just the editors.
+                        this.plugin.refreshNoteDots();
                     }));
 
             new Setting(folderPanel)
@@ -6170,10 +6284,20 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
                         // there is a main passage.
                         const parentId = mainRefs.length ? mainIdOf.get(mainRefs[0].rr.key) : null;
                         const parentCanon = mainRefs.length ? mainRefs[0].rr.key : "";
+                        // A crosslink that says nothing the note's own passage
+                        // does not already span — a reference to a verse inside
+                        // the passage itself — draws no bar when the folder
+                        // asks for that. The prose keeps the link either way;
+                        // only the gutter bar goes.
+                        const showScoped = fileSettings.showScopedCrosslinks !== false;
+                        const scopedInside = (key) =>
+                            !showScoped && refList.some(mainKey => canonContains(mainKey, key));
                         const seenCross = new Set();
+                        // Every other reference is a crosslink.
                         for (const [, linkText, , refRaw] of text.matchAll(linkRegex)) {
                             const rr = resolveNoteRef(refRaw);
                             if (!rr || seenMain.has(rr.key) || seenCross.has(rr.key)) continue;
+                            if (scopedInside(rr.key)) continue;
                             seenCross.add(rr.key);
                             const id = "X:" + file.basename + ":" + (parentId || "-") + ":" + rr.key;
                             fillNoteRef(rr, id);
@@ -6380,6 +6504,14 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
                             const cN = (usedCrossIds[crossCore] = (usedCrossIds[crossCore] || 0) + 1);
                             const id = cN === 1 ? crossCore : crossCore + "#" + cN;
                             const canon = canonRange(c.refRaw) || rp || "?" + i;
+                            // A crosslink to verses the section's own heading
+                            // already covers adds no bar when the list says so:
+                            // the section's bar spans them already. The link
+                            // stays in the text; only the gutter bar goes.
+                            const parentRec = parentId ? typedData.contentOf[parentId] : null;
+                            const parentRefs = (parentRec && parentRec.refList) || [];
+                            if ((this.settings.listScopedCrosslinks || {})[base] === false
+                                && parentRefs.some(mk => canonContains(mk, canon))) return;
                             const dedupeKey = (parentId || "-") + "\u0000" + canon;
                             if (seenCross.has(dedupeKey)) return;
                             seenCross.set(dedupeKey, id);
@@ -6560,6 +6692,9 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
         }
         if (!this.settings.listShowPassage || typeof this.settings.listShowPassage !== "object") {
             this.settings.listShowPassage = {};
+        }
+        if (!this.settings.listScopedCrosslinks || typeof this.settings.listScopedCrosslinks !== "object") {
+            this.settings.listScopedCrosslinks = {};
         }
         if (!this.settings.listCaretTargets || typeof this.settings.listCaretTargets !== "object") {
             this.settings.listCaretTargets = {};
@@ -6758,6 +6893,9 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
             openMode: DEFAULT_OPEN_MODE,
             showPassage: true,
             caretTarget: DEFAULT_CARET_TARGET,
+            // References already covered by the note's own passage still draw
+            // their crosslink bar until the reader says otherwise.
+            showScopedCrosslinks: true,
         };
         return "";
     }
@@ -6830,6 +6968,7 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
             refPlacement: placementOf(hit && hit.refPlacement, DEFAULT_REF_PLACEMENT),
             srcPlacement: placementOf(hit && hit.srcPlacement, DEFAULT_SRC_PLACEMENT),
             openMode: openModeOf(hit && hit.openMode),
+            showScopedCrosslinks: !hit || hit.showScopedCrosslinks !== false,
         };
     }
 
@@ -6868,6 +7007,7 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
                 openMode: openModeOf((this.settings.noteOpenModes || {})[base]),
                 showPassage: (this.settings.listShowPassage || {})[base] !== false,
                 caretTarget: caretTargetOf((this.settings.listCaretTargets || {})[base]),
+                showScopedCrosslinks: (this.settings.listScopedCrosslinks || {})[base] !== false,
             };
         }
         const hit = this.closestFolderSetting(path);
@@ -6882,6 +7022,7 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
             openMode: openModeOf(hit && hit.openMode),
             showPassage: !hit || hit.showPassage !== false,
             caretTarget: caretTargetOf(hit && hit.caretTarget),
+            showScopedCrosslinks: !hit || hit.showScopedCrosslinks !== false,
         };
     }
 
@@ -8351,44 +8492,135 @@ class StepInterfaceDOM {
             }
         }
 
-        const slotEnds = [];   // slot -> max verse index used
-        const slotOf = {};
-        noteList.forEach(item => {
-            let s = 0;
-            while (s < slotEnds.length && slotEnds[s] >= item.e.min) s++;
-            slotOf[item.nb] = s;
-            slotEnds[s] = item.e.max;
-        });
-
-        // Belt and braces: two bars in one lane must never share a verse. The
-        // greedy pass above already guarantees it, but this runs on every
-        // layout (resize, reflow, font load) and is cheap, so it is asserted
-        // rather than assumed: an overlapping pair is pushed to a new lane and
-        // the gutter widens to fit.
-        (function enforceNoOverlap() {
-            const perSlot = {};
-            noteList.forEach(it => { (perSlot[slotOf[it.nb]] = perSlot[slotOf[it.nb]] || []).push(it); });
-            let extra = 0;
-            Object.keys(perSlot).forEach(k => {
-                const items = perSlot[k].slice().sort((a, b) => a.e.min - b.e.min);
-                let worst = -Infinity;
-                items.forEach(it => {
-                    if (it.e.min <= worst) {
-                        // Overlaps something already in this lane: move it out.
-                        let s = slotEnds.length;
-                        slotOf[it.nb] = s;
-                        slotEnds[s] = it.e.max;
-                        extra++;
-                    } else {
-                        worst = it.e.max;
-                    }
-                });
+        // Where each bar paints, in the container's own content coordinates,
+        // measured before any bar is placed. A bar's column is decided from
+        // the space it really covers, not from the verse numbers it stands
+        // for: verse boxes overlap each other. A verse that begins part-way
+        // along a line takes that whole line as its top, and its raised verse
+        // number reaches above the line as well, so indexing by verse let two
+        // bars in one column cross — the earlier pass only compared indices,
+        // which is a proxy for vertical position and not the thing itself.
+        // Two constants the stylesheet also knows: the 1px inset that keeps
+        // touching bars apart, and .step-note-bar's min-height, which is a
+        // floor on the height actually painted.
+        const BAR_INSET = 1;
+        const BAR_MIN_H = 10;
+        const boxOf = (el) => {
+            // getClientRects gives the line fragments; getBoundingClientRect
+            // gives their union plus any child that overflows it (the raised
+            // verse number), which is exactly the bleed to avoid.
+            const rects = el && el.getClientRects ? Array.from(el.getClientRects()) : [];
+            const use = rects.length ? rects : (el ? [el.getBoundingClientRect()] : []);
+            let top = Infinity, bottom = -Infinity;
+            use.forEach(r => {
+                if (r.top < top) top = r.top;
+                if (r.bottom > bottom) bottom = r.bottom;
             });
-            if (extra) slotEnds.__widened = true;
+            if (!isFinite(top) || !isFinite(bottom)) {
+                const r = el.getBoundingClientRect();
+                top = r.top; bottom = r.bottom;
+            }
+            return { top, bottom };
+        };
+        const paintOf = {};
+        const measureBar = (item) => {
+            const b1 = boxOf(verses[item.e.min].verse);
+            const b2 = boxOf(verses[item.e.max].verse);
+            const top = b1.top - contRect.top + cont.scrollTop + BAR_INSET;
+            const bottom = b2.bottom - contRect.top + cont.scrollTop - BAR_INSET;
+            return { top: top, h: Math.max(BAR_MIN_H, bottom - top) };
+        };
+
+        const slotBars = [];   // slot -> the painted boxes already in it
+        const slotOf = {};
+        let maxSlot = 0;
+        // Rounding slack only: a sub-pixel touch is not a crossing, a real
+        // one is.
+        const EPS = 0.25;
+        const crosses = (a, b) =>
+            a.top < b.top + b.h - EPS && b.top < a.top + a.h - EPS;
+        const fitsIn = (box, s) => {
+            const bars = slotBars[s];
+            if (!bars) return true;
+            for (let i = 0; i < bars.length; i++) if (crosses(box, bars[i])) return false;
+            return true;
+        };
+        const firstFreeSlot = (box) => {
+            for (let s = 0; ; s++) if (fitsIn(box, s)) return s;
+        };
+        const placeIn = (item, s) => {
+            (slotBars[s] = slotBars[s] || []).push(paintOf[item.nb]);
+            slotOf[item.nb] = s;
+        };
+        // Placed from the top down, each bar taking the shallowest column it
+        // fits in. For intervals that greedy is optimal: it never opens a
+        // column a later bar could have shared, so the gutter is only ever as
+        // wide as the overlaps really force it to be, and a bar moves into
+        // blank space to its left because nothing is ever placed to the right
+        // of a column that was free. Bars starting at the same height go
+        // longest-first, which keeps a long span reading as the left rail.
+        // The order is read from the measurements of this pass, because a
+        // change of gutter rewraps the text and can change them.
+        const bottomOf = (nb) => paintOf[nb].top + paintOf[nb].h;
+        const packColumns = () => {
+            slotBars.length = 0;
+            Object.keys(slotOf).forEach(k => { delete slotOf[k]; });
+            const byTop = noteList.slice().sort((a, b) =>
+                paintOf[a.nb].top - paintOf[b.nb].top
+                || bottomOf(b.nb) - bottomOf(a.nb)
+                || a.e.min - b.e.min);
+            byTop.forEach(item => placeIn(item, firstFreeSlot(paintOf[item.nb])));
+            maxSlot = 0;
+            Object.keys(slotOf).forEach(k => { if (slotOf[k] > maxSlot) maxSlot = slotOf[k]; });
+        };
+        const repack = () => {
+            noteList.forEach(item => { paintOf[item.nb] = measureBar(item); });
+            packColumns();
+        };
+
+        // The gutter is part of the measurement, not something applied
+        // afterwards. Widening it narrows the text, which rewraps the verses
+        // and moves every bar; setting it after the bars were placed left them
+        // painted against a layout that no longer existed, and they only
+        // caught up on the next injection. So: measure, pack, widen, measure
+        // again, until the width the columns need is the width already in
+        // place. The last thing that happens is always a measurement against
+        // the layout as it now stands.
+        const gutterFor = (ms) => 20 + ms * 8;
+        const gutterNow = () => Math.round(parseFloat(getComputedStyle(cont).paddingLeft) || 0);
+        const setGutter = (px) => { cont.style.paddingLeft = px + "px"; };
+        if (cont && cont !== document.body) {
+            for (let pass = 0; pass < 4; pass++) {
+                repack();
+                const want = gutterFor(maxSlot);
+                if (gutterNow() === want) break;
+                setGutter(want);
+            }
+        }
+        // Final pass, always: the columns and the boxes they were packed from
+        // must agree with the width in place now.
+        repack();
+
+        // Asserted, not assumed: this runs on every layout (resize, reflow,
+        // font load), so a crossing introduced anywhere is caught here and
+        // moved out to a column of its own rather than left on screen.
+        (function enforceNoOverlap() {
+            let moves = 0;
+            noteList.forEach(item => {
+                const box = paintOf[item.nb];
+                const cur = slotOf[item.nb];
+                const others = (slotBars[cur] || []).filter(b => b !== box);
+                if (!others.some(b => crosses(box, b))) return;
+                const at = slotBars[cur].indexOf(box);
+                if (at < 0) return;
+                slotBars[cur].splice(at, 1);
+                placeIn(item, firstFreeSlot(box));
+                moves++;
+            });
+            if (moves && window.__stepBarDbg) window.__stepBarDbg.overlapMoves = moves;
         })();
 
         const dbg = [];
-        let maxSlot = 0;
         let added = 0;
 
         // Every bar is a plain solid bar: whole-book references
@@ -8400,7 +8632,6 @@ class StepInterfaceDOM {
             // exist) collapses the gutter back to the base padding.
             maxSlot = Math.max(maxSlot, slot);
                 const firstV = verses[item.e.min].verse;
-                const lastV = verses[item.e.max].verse;
 
                 // Idempotency, but only for a bar that still means the
                 // same thing: one bar per note per page, at the right range.
@@ -8413,8 +8644,16 @@ class StepInterfaceDOM {
                 // the id plus the range it is drawn over, so a bar whose
                 // meaning moved is rebuilt in place and one that did not is
                 // left untouched (no flicker, no duplicated listeners).
+                // The box it paints and the column it sits in are part of that
+                // signature too: a reflow (resize, font load, the gutter
+                // widening) moves bars without changing what they mean, and a
+                // bar left at its old coordinates is exactly how two bars end
+                // up crossing after a resize.
+                const paint = paintOf[item.nb] || measureBar(item);
                 const refStr = verses[item.e.min].canon + ".." + verses[item.e.max].canon;
                 const sig = item.nb + "|" + refStr + "|" + slot
+                    + "|t" + Math.round(paint.top) + "|h" + Math.round(paint.h)
+                    + "|x" + Math.round(panel.x || 0)
                     + "|" + JSON.stringify(stackOf[item.nb] || null);
                 const existing = cont.querySelector('.step-note-bar[data-note="' + item.nb.replace(/"/g, "") + '"]');
                 if (existing) {
@@ -8476,20 +8715,14 @@ class StepInterfaceDOM {
                 // Measure the range from viewport rects, converted
                 // to container-content coordinates (accounting for
                 // container scroll) so inline spans can't inflate it.
-                const r1 = firstV.getBoundingClientRect();
-                const r2 = lastV.getBoundingClientRect();
-                // The verse span includes the raised verse number,
-                // so its rect top sits above the text line. Align the
-                // bar to the text's own line box instead.
-                const lineH1 = parseFloat(getComputedStyle(firstV).lineHeight) || r1.height;
-                // Stretch the bar to cover the full vertical extent of the
-                // referenced text: top of the verse number down to the bottom
-                // of the last verse's final line.
-                const top1 = r1.top - contRect.top + cont.scrollTop;
-                const bottom2 = r2.bottom - contRect.top + cont.scrollTop;
-                bar.style.top = top1 + "px";
-                bar.style.height = Math.max(10, bottom2 - top1) + "px";
-                dbg.push("#" + added + " s" + slot + " t" + Math.round(top1) + " h" + Math.round(bottom2 - top1) + " " + verses[item.e.min].canon + ".." + verses[item.e.max].canon);
+                // The painted box was measured before the columns were
+                // assigned, and a bar has to cover exactly that box: the
+                // overlap test and the drawn bar must agree, so this does not
+                // re-measure. Aligned to the text's own line boxes rather
+                // than the verse span, which reaches up into the line above.
+                bar.style.top = paint.top + "px";
+                bar.style.height = paint.h + "px";
+                dbg.push("#" + added + " s" + slot + " t" + Math.round(paint.top) + " h" + Math.round(paint.h) + " " + verses[item.e.min].canon + ".." + verses[item.e.max].canon);
 
                 bar.__range = { min: panel.start + item.e.min, max: panel.start + item.e.max };
                 // Which passage panel this bar belongs to. Two
@@ -8620,10 +8853,8 @@ class StepInterfaceDOM {
                 b.remove();
             });
         }
-        // Adaptive gutter: widen padding to fit the slot stack
-        if (cont && cont !== document.body) {
-            cont.style.paddingLeft = (20 + maxSlot * 8) + "px";
-        }
+        // Adaptive gutter was widened by the packing above, before anything
+        // was drawn; there is nothing left to apply here.
         if (dbg.length) {
             // debug info goes to the console log in the plugin; no title edit
         }
@@ -10899,6 +11130,78 @@ class StepInterfaceObsidian {
         // Create the popover for one bar hit. Pinned popovers get a header
         // toolbar (open-in-Obsidian button), are draggable by the header and
         // resizable from the corner.
+        // The anchor reference in a popover's title, as a real link.
+        //
+        // (a) Its href is the STEP URL for that passage, which is what makes it
+        //     hoverable: LinkPopout reads `a[href]` starting with urlPrefix, so
+        //     the verse-text preview opens on it exactly as it does on a link
+        //     written in a note.
+        // (b) Clicking it navigates the pane the popover hangs off, rather than
+        //     opening a browser tab (which is what a plain external link would
+        //     do). The click is stopped here so neither Obsidian's external-link
+        //     handler nor its page preview sees it.
+        this._passageLink = (label, canon, webviewEl, colour) => {
+            const a = document.createElement("a");
+            a.textContent = label;
+            a.className = "step-bar-popover-anchor";
+            let url = "";
+            try { url = this.plugin.urlRef_url(String(canon || "")) || ""; } catch (e) { url = ""; }
+            if (url) a.setAttribute("href", url);
+            // Inherit the title's colour (the header is the bar's colour, so
+            // white or dark grey is decided there) and read as a link by being
+            // underlined, like the source links on the line below.
+            a.style.color = "inherit";
+            a.style.textDecoration = "underline";
+            a.style.textDecorationThickness = "1px";
+            a.style.textUnderlineOffset = "2px";
+            a.style.cursor = "pointer";
+            a.style.position = "relative";
+            a.style.zIndex = "3";
+            a.addEventListener("mouseenter", () => { a.style.filter = "brightness(1.35)"; });
+            a.addEventListener("mouseleave", () => { a.style.filter = ""; });
+            a.addEventListener("click", (ev) => {
+                ev.preventDefault();
+                ev.stopPropagation();
+                if (ev.stopImmediatePropagation) ev.stopImmediatePropagation();
+                if (!url) return;
+                // A modified click means "somewhere else, not here": a new
+                // STEP tab rather than navigating the pane this box hangs off.
+                const newTab = !!(ev.ctrlKey || ev.metaKey || ev.shiftKey);
+                this.goToPassage(url, webviewEl, newTab).catch(() => {});
+            });
+            return a;
+        };
+
+        // Navigate the pane to a passage. The guest page is told to change its
+        // own location, which keeps the same <webview> (and therefore the same
+        // injected bars, listeners and popover slots) instead of recreating the
+        // pane through a fresh view state. A pane that is gone falls back to
+        // the tab-navigation path used everywhere else.
+        this.goToPassage = async (url, webviewEl, newTab) => {
+            if (!url) return;
+            // The box describes the page it was opened on, which is about to be
+            // a different page; take it down first.
+            try { if (this._closeBarPopover) this._closeBarPopover(); } catch (e) {}
+            const wv = (!newTab && webviewEl && webviewEl.isConnected) ? webviewEl : null;
+            if (wv && typeof wv.executeJavaScript === "function") {
+                try {
+                    await wv.executeJavaScript(
+                        `(function(){ try { location.href = ${JSON.stringify(url)}; } catch (e) {} return true; })()`);
+                    return;
+                } catch (e) { /* fall through to the leaf path */ }
+            }
+            try {
+                const leaf = newTab ? null : this.plugin.findStepLeaf();
+                const target = leaf || this.plugin.app.workspace.getLeaf("tab");
+                if (target && typeof target.setViewState === "function") {
+                    await target.setViewState({ type: "webviewer", active: true, state: { url } });
+                    this.plugin.app.workspace.revealLeaf(target);
+                    return;
+                }
+            } catch (e) { /* fall through */ }
+            window.open(url, "_blank");
+        };
+
         this.openBarPopover = async (webviewEl, hit, pinned, opts) => {
             // opts.adjacent: the note belongs to a row in the "Wider
             // References" list. Its own title bar is unused — the row, stretched
@@ -11132,6 +11435,21 @@ class StepInterfaceObsidian {
             const refListText = Array.isArray(info.refList)
                 ? info.refList.map(showRef).filter(Boolean).join(", ")
                 : "";
+            // The references the title names, each with the canonical range it
+            // links to: the bar's own passage(s). A note whose bar has no
+            // passage at all has nothing to link to and keeps plain text.
+            const anchorPairs = [];
+            if (Array.isArray(info.refList) && info.refList.length) {
+                for (const r of info.refList) {
+                    const t = showRef(r);
+                    if (t) anchorPairs.push([t, String(r)]);
+                }
+            }
+            if (!anchorPairs.length) {
+                const c = info.parentCanon || info.ownCanon;
+                const t = showRef(c);
+                if (t) anchorPairs.push([t, String(c)]);
+            }
             // A note or segment with no anchor reference is titled by its title
             // alone. Falling back on the crosslink's own verse labelled a
             // note's header with a link it merely mentions — the one place a
@@ -11146,7 +11464,25 @@ class StepInterfaceObsidian {
             const bottomType = info.type && String(info.type).trim() ? String(info.type).trim() : "";
             const bottomSource = info.source && String(info.source).trim() ? String(info.source).trim() : "";
             const bottomText = bottomSource ? (bottomType ? bottomType + " (" + bottomSource + ")" : "(" + bottomSource + ")") : bottomType;
-            titleEl.setText(topText || bottomText || info.label || "");
+            // Title, with the anchor reference drawn as a link to its passage
+            // and the note's own title as plain text after it. The link uses
+            // the same hover pipeline as any other reference (LinkPopout), so
+            // resting on it previews the verses before the click.
+            while (titleEl.firstChild) titleEl.removeChild(titleEl.firstChild);
+            let titleWrote = false;
+            if (anchorPairs.length) {
+                anchorPairs.forEach(([label, canon], i) => {
+                    if (i) titleEl.appendText(", ");
+                    titleEl.appendChild(this._passageLink(label, canon, webviewEl, info.colour));
+                });
+                titleWrote = true;
+            }
+            if (hasTitle) {
+                if (titleWrote) titleEl.appendText(" - ");
+                titleEl.appendText(String(info.title).trim());
+                titleWrote = true;
+            }
+            if (!titleWrote) titleEl.setText(bottomText || info.label || "");
             titleEl.style.fontWeight = "700";
             titleEl.style.fontSize = "15px";
             titleEl.style.color = darkText ? "#3a3a3a" : "#ffffff";

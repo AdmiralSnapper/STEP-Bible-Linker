@@ -9,7 +9,6 @@
     "ESV"
   ],
   "typedColours": {
-    "Sermons": "#a74301",
     "Day of the LORD": "#d3ce3c",
     "Messiah": "#ff2e2e",
     "Trinity": "#ffffff",
@@ -17,14 +16,10 @@
     "Big Idea & Takeaway": "#4f3026"
   },
   "listDefaultSources": {
-    "Day of the LORD": "",
-    "Sermons": "[[EV Church]]"
+    "Day of the LORD": ""
   },
-  "noteOpenModes": {
-    "Sermons": "tab"
-  },
+  "noteOpenModes": {},
   "listShowPassage": {
-    "Sermons": false,
     "Big Idea": false,
     "Notes": false,
     "Big Idea & Takeaway": false
@@ -37,6 +32,10 @@
     "Trinity": "text",
     "Big Idea & Takeaway": "text"
   },
+  "listScopedCrosslinks": {
+    "Notes": false,
+    "Big Idea & Takeaway": false
+  },
   "noteTypesFolder": "Second Brain/Bible",
   "folderSettings": {
     "Second Brain/Atoms": {
@@ -48,15 +47,26 @@
       "caretTarget": "text",
       "openMode": "tab",
       "refPlacement": "top"
+    },
+    "Second Brain/Bible/Sermons": {
+      "mainPassage": false,
+      "colour": "#ab2c0d",
+      "template": "Second Brain/Templates/Sermon Template.md",
+      "refPlacement": "top",
+      "srcPlacement": "bottom",
+      "openMode": "popout",
+      "showPassage": true,
+      "caretTarget": "title",
+      "showScopedCrosslinks": true
     }
   },
   "popoutVisiblePassages": true,
   "alwaysOpenNewStepTab": false,
   "lastAddDest": {
     "kind": "list",
-    "path": "Second Brain/Bible/Sermons.md"
+    "path": "Second Brain/Bible/Day of the LORD.md"
   },
-  "lastNotePath": "Second Brain/Bible/Sermons.md",
+  "lastNotePath": "Second Brain/Bible/Day of the LORD.md",
   "noteLinesColour": "#226b37",
   "autoSyncOnNavigation": false,
   "autoCloseSearchPanel": false,

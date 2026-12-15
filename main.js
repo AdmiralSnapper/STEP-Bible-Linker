@@ -59,6 +59,10 @@ const DEFAULT_SETTINGS = {
     // Always open a searched reference in a fresh tab. Turned off, an open
     // STEP pane is reused instead.
     alwaysOpenNewStepTab: false,
+    // Draw a pinned note bar in the right-hand gutter of the STEP page rather
+    // than the left one, so the notes a reader has opened are the ones on the
+    // right. Pinning it again unpins it and it returns to the left gutter.
+    movePinnedBarsRight: false,
     // The destination picked last in the Add note tab, re-selected when that
     // tab is next opened. { kind: "folder"|"list"|"listNew", path } — path is
     // the folder or the list file; a list's *new note* row has no path.
@@ -2007,6 +2011,20 @@ class StepBibleLinkerSettingTab extends PluginSettingTab {
                 }));
 
         new Setting(containerEl)
+            .setName("Move pinned note bars to the right of page")
+            .setDesc("A pinned note bar moves to the matching gutter on the right, so the notes you have opened stand apart from the ones you have not. Bars keep stacking there as you work through a passage — closing a note leaves its bar on the right. Click a bar on the right again to unpin it, and it returns to the left.")
+            .addToggle(toggle => toggle
+                .setValue(this.plugin.settings.movePinnedBarsRight === true)
+                .onChange(async (value) => {
+                    this.plugin.settings.movePinnedBarsRight = value;
+                    await this.plugin.saveSettings();
+                    // The page draws both gutters, and it is told the setting
+                    // as it is injected: rebuild so the bars move now rather
+                    // than at the next refresh.
+                    await this.plugin.refreshNoteDots();
+                }));
+
+        new Setting(containerEl)
             .setName("Load text popout for visible passages")
             .setDesc("When hovering a link, detect if the passage is already open in STEP, and highlight the text rather than loading a popout.")
             .addToggle(toggle => toggle
@@ -3503,6 +3521,15 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
         // Note-dots state (vault scan derived from the per-file text cache)
         this._noteDotsCache = null;
         this._noteDotsTextCache = {};
+        // Bars the reader has pinned, and so marked as read: they keep the
+        // right-hand gutter until the bar itself is clicked again. It is a
+        // set that accumulates rather than "the one pinned popover", because
+        // the point of the right gutter is to build up a picture of what has
+        // been read as the reader works through a chapter. Lives on the plugin
+        // so a page built later (a newly opened tab, a navigation) is told
+        // about every mark already made. Session only: a fresh start is a
+        // fresh read.
+        this._barReadIds = new Set();
         // Paths whose text must be read from disk, not from Obsidian's read
         // cache: a file we have just written can still hand back its old
         // contents through cachedRead, and the bars then reflect the file as
@@ -6590,6 +6617,16 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
                 }
             }
 
+            // A bar that is no longer in the vault can never be marked as
+            // read again: drop its id, so a deleted, renamed or re-filed note
+            // does not leave a name behind that no bar will ever match.
+            try {
+                const live = new Set(Object.keys((this._noteDotsCache.typedData || {}).contentOf || {}));
+                for (const id of Array.from(this._barReadIds || [])) {
+                    if (!live.has(id)) this._barReadIds.delete(id);
+                }
+            } catch (e) {}
+
             // STEP 3: push the FULL vault map + bookMap once per webview.
             // The page intersects it with the CURRENT verses at injection time,
             // so observer reruns during internal navigation always use fresh refs
@@ -6602,6 +6639,8 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
                 `window.__stepNoteBounds = ${JSON.stringify(this._noteDotsCache.bounds || {})};` +
                 `window.__stepBookOrder = ${JSON.stringify(BibleInformation.getBookOrder())};` +
                 `window.__stepBarColour = ${JSON.stringify(FALLBACK_BAR_COLOUR)};` +
+                `window.__stepPinnedRight = ${this.settings.movePinnedBarsRight === true};` +
+                `window.__stepPinnedIds = ${JSON.stringify(Array.from(this._barReadIds || []))};` +
                 `window.__stepLastNoteColour = ${JSON.stringify(this.lastNoteColour())};`);
 
             // 4b. Hand the page its DOM layer. StepInterfaceDOM is authored as
@@ -7941,6 +7980,9 @@ class StepInterfaceDOM {
         window.__stepSetSelfLit = (entry) => window.__stepDOM.setSelfLit(entry);
         window.__stepInLane = (id, page) => window.__stepDOM.inLane(id, page);
         window.__stepHoldBars = (byPage) => window.__stepDOM.holdBars(byPage);
+        // The host owns which notes are pinned; the page owns where a pinned
+        // bar is drawn. Ids only, so the page never has to understand pins.
+        window.__stepSetPinned = (ids) => window.__stepDOM.setPinned(ids);
         window.__stepBarState = (state) => window.__stepDOM.barState(state);
         window.__stepLaneOf = (page) => window.__stepDOM.laneOf(page);
         window.__stepBarAt = (x, y) => window.__stepDOM.barAt(x, y);
@@ -8531,26 +8573,42 @@ class StepInterfaceDOM {
             return { top: top, h: Math.max(BAR_MIN_H, bottom - top) };
         };
 
-        const slotBars = [];   // slot -> the painted boxes already in it
+        // Pinned bars can be lifted out of the left gutter and set down in a
+        // matching one on the right of the page, so the reader can see at a
+        // glance which notes they have already opened. The two gutters are
+        // packed independently: a bar on the right cannot collide with one on
+        // the left, and taking a pin out of the left gutter frees its column
+        // for the bars that stay there.
+        //
+        // Only single-panel pages: a page showing two passages side by side
+        // has no single right-hand gutter to put a bar in, and a bar there
+        // would land in the other passage's text.
+        const pinnedRight = window.__stepPinnedRight === true && panels.length === 1;
+        const pinnedIds = new Set(pinnedRight && Array.isArray(window.__stepPinnedIds) ? window.__stepPinnedIds : []);
+        const sideOf = {};     // note -> "L" | "R"
+        const slotBars = { L: [], R: [] };   // side -> slot -> the painted boxes already in it
         const slotOf = {};
         let maxSlot = 0;
+        let maxSlotR = -1;
         // Rounding slack only: a sub-pixel touch is not a crossing, a real
         // one is.
         const EPS = 0.25;
         const crosses = (a, b) =>
             a.top < b.top + b.h - EPS && b.top < a.top + a.h - EPS;
-        const fitsIn = (box, s) => {
-            const bars = slotBars[s];
+        const sideFor = (nb) => (pinnedIds.has(nb) ? "R" : "L");
+        const fitsIn = (box, s, side) => {
+            const bars = slotBars[side][s];
             if (!bars) return true;
             for (let i = 0; i < bars.length; i++) if (crosses(box, bars[i])) return false;
             return true;
         };
-        const firstFreeSlot = (box) => {
-            for (let s = 0; ; s++) if (fitsIn(box, s)) return s;
+        const firstFreeSlot = (box, side) => {
+            for (let s = 0; ; s++) if (fitsIn(box, s, side)) return s;
         };
-        const placeIn = (item, s) => {
-            (slotBars[s] = slotBars[s] || []).push(paintOf[item.nb]);
+        const placeIn = (item, s, side) => {
+            (slotBars[side][s] = slotBars[side][s] || []).push(paintOf[item.nb]);
             slotOf[item.nb] = s;
+            sideOf[item.nb] = side;
         };
         // Placed from the top down, each bar taking the shallowest column it
         // fits in. For intervals that greedy is optimal: it never opens a
@@ -8563,15 +8621,23 @@ class StepInterfaceDOM {
         // change of gutter rewraps the text and can change them.
         const bottomOf = (nb) => paintOf[nb].top + paintOf[nb].h;
         const packColumns = () => {
-            slotBars.length = 0;
+            slotBars.L.length = 0;
+            slotBars.R.length = 0;
             Object.keys(slotOf).forEach(k => { delete slotOf[k]; });
             const byTop = noteList.slice().sort((a, b) =>
                 paintOf[a.nb].top - paintOf[b.nb].top
                 || bottomOf(b.nb) - bottomOf(a.nb)
                 || a.e.min - b.e.min);
-            byTop.forEach(item => placeIn(item, firstFreeSlot(paintOf[item.nb])));
+            byTop.forEach(item => {
+                const side = sideFor(item.nb);
+                placeIn(item, firstFreeSlot(paintOf[item.nb], side), side);
+            });
             maxSlot = 0;
-            Object.keys(slotOf).forEach(k => { if (slotOf[k] > maxSlot) maxSlot = slotOf[k]; });
+            maxSlotR = -1;
+            Object.keys(slotOf).forEach(k => {
+                if (sideOf[k] === "R") { if (slotOf[k] > maxSlotR) maxSlotR = slotOf[k]; }
+                else if (slotOf[k] > maxSlot) maxSlot = slotOf[k];
+            });
         };
         const repack = () => {
             noteList.forEach(item => { paintOf[item.nb] = measureBar(item); });
@@ -8587,15 +8653,40 @@ class StepInterfaceDOM {
         // place. The last thing that happens is always a measurement against
         // the layout as it now stands.
         const gutterFor = (ms) => 20 + ms * 8;
-        const gutterNow = () => Math.round(parseFloat(getComputedStyle(cont).paddingLeft) || 0);
-        const setGutter = (px) => { cont.style.paddingLeft = px + "px"; };
+        const gutterNow = (side) => Math.round(
+            parseFloat(getComputedStyle(cont)[side === "R" ? "paddingRight" : "paddingLeft"]) || 0);
+        // The right gutter is ours to add or take away, so the container has
+        // to be able to get back the padding it came with. A passage holder
+        // may carry a right padding of its own; setting it to 0 when the last
+        // pin goes back to the left would silently flatten it.
+        const padRBase = () => {
+            if (cont.__stepPadRBase == null) cont.__stepPadRBase = gutterNow("R");
+            return cont.__stepPadRBase;
+        };
+        // Nothing pinned on the right means no added right gutter at all, so
+        // a page with this setting on and nothing yet read is laid out
+        // exactly as it is without it.
+        const wantGutter = (side) => side === "R"
+            ? (maxSlotR < 0 ? padRBase() : Math.max(padRBase(), gutterFor(maxSlotR)))
+            : gutterFor(maxSlot);
+        const setGutter = (px, side) => {
+            if (side === "R") cont.style.paddingRight = px + "px";
+            else cont.style.paddingLeft = px + "px";
+        };
         if (cont && cont !== document.body) {
-            for (let pass = 0; pass < 4; pass++) {
+            for (let pass = 0; pass < 6; pass++) {
                 repack();
-                const want = gutterFor(maxSlot);
-                if (gutterNow() === want) break;
-                setGutter(want);
+                let settled = true;
+                ["L", "R"].forEach(side => {
+                    const want = wantGutter(side);
+                    if (gutterNow(side) !== want) { setGutter(want, side); settled = false; }
+                });
+                if (settled) break;
             }
+            // The setting was turned off, or the last pin went back to the
+            // left, while a right gutter was in place: give the width back,
+            // or the text stays narrow for a gutter with nothing in it.
+            if (maxSlotR < 0 && gutterNow("R") !== padRBase()) setGutter(padRBase(), "R");
         }
         // Final pass, always: the columns and the boxes they were packed from
         // must agree with the width in place now.
@@ -8609,12 +8700,14 @@ class StepInterfaceDOM {
             noteList.forEach(item => {
                 const box = paintOf[item.nb];
                 const cur = slotOf[item.nb];
-                const others = (slotBars[cur] || []).filter(b => b !== box);
+                const side = sideOf[item.nb] || "L";
+                const col = slotBars[side][cur] || [];
+                const others = col.filter(b => b !== box);
                 if (!others.some(b => crosses(box, b))) return;
-                const at = slotBars[cur].indexOf(box);
+                const at = col.indexOf(box);
                 if (at < 0) return;
-                slotBars[cur].splice(at, 1);
-                placeIn(item, firstFreeSlot(box));
+                col.splice(at, 1);
+                placeIn(item, firstFreeSlot(box, side), side);
                 moves++;
             });
             if (moves && window.__stepBarDbg) window.__stepBarDbg.overlapMoves = moves;
@@ -8627,10 +8720,14 @@ class StepInterfaceDOM {
         // are expanded to the book's verses when the map is built.
         noteList.forEach(item => {
             const slot = slotOf[item.nb];
+            // Which gutter this bar lives in: "L" is the reader's usual
+            // one, "R" the right-hand one a pinned bar moves to.
+            const side = sideOf[item.nb] || "L";
             // Track widest slot regardless of whether the bar is
             // newly added — otherwise re-injection (bars already
             // exist) collapses the gutter back to the base padding.
-            maxSlot = Math.max(maxSlot, slot);
+            if (side === "R") maxSlotR = Math.max(maxSlotR, slot);
+            else maxSlot = Math.max(maxSlot, slot);
                 const firstV = verses[item.e.min].verse;
 
                 // Idempotency, but only for a bar that still means the
@@ -8654,6 +8751,7 @@ class StepInterfaceDOM {
                 const sig = item.nb + "|" + refStr + "|" + slot
                     + "|t" + Math.round(paint.top) + "|h" + Math.round(paint.h)
                     + "|x" + Math.round(panel.x || 0)
+                    + "|g" + side
                     + "|" + JSON.stringify(stackOf[item.nb] || null);
                 const existing = cont.querySelector('.step-note-bar[data-note="' + item.nb.replace(/"/g, "") + '"]');
                 if (existing) {
@@ -8709,8 +8807,21 @@ class StepInterfaceDOM {
                 }
                 // Fixed gutter position; widths live in the
                 // stylesheet so :hover can still widen a bar.
+                //
+                // The right-hand gutter is set from the right edge rather
+                // than the left one: a bar widens towards the text on hover
+                // and while its note is open, and anchored on the right it
+                // grows leftwards, into the gutter, instead of out past the
+                // page's edge.
                 const baseLeft = 2;
-                bar.style.left = ((panel.x || 0) + baseLeft + slotX * 8) + "px";
+                if (side === "R") {
+                    bar.dataset.side = "R";
+                    bar.style.left = "auto";
+                    bar.style.right = baseLeft + slotX * 8 + "px";
+                } else {
+                    bar.style.right = "auto";
+                    bar.style.left = ((panel.x || 0) + baseLeft + slotX * 8) + "px";
+                }
 
                 // Measure the range from viewport rects, converted
                 // to container-content coordinates (accounting for
@@ -8952,6 +9063,68 @@ class StepInterfaceDOM {
         const MIN_TRAVEL = 6;
         let drag = null;
 
+        // The box whose scrolling moves this panel's text: a pane of its own
+        // when the page scrolls inside one, otherwise the window.
+        const scrollBox = (panel) => {
+            let el = (panel && panel.cont) || null;
+            if (!el || el === document.body || el === document.documentElement) {
+                const v = panel && panel.verses && panel.verses[0];
+                el = (v && v.verse) || null;
+            }
+            while (el && el !== document.body && el !== document.documentElement) {
+                try {
+                    const st = getComputedStyle(el);
+                    if (/(auto|scroll|overlay)/.test(st.overflowY) && el.scrollHeight > el.clientHeight + 1) {
+                        const r = el.getBoundingClientRect();
+                        return { el: el, top: r.top, bottom: r.bottom };
+                    }
+                } catch (e) { }
+                el = el.parentElement;
+            }
+            return { el: null, top: 0, bottom: window.innerHeight };
+        };
+
+        // Scrolling while the button is held.
+        //
+        // A mouse wheel scrolls the passage mid-drag: the browser sends wheel
+        // events and the scroll listener re-anchors the end of the range. A
+        // laptop touchpad cannot. With a button held, its two-finger scroll
+        // gesture is taken as pointer movement — the cursor just moves and no
+        // wheel event is ever produced — so there is nothing for the page to
+        // react to and nothing the page can prevent or emulate. The drag
+        // therefore scrolls itself: hold the pointer in a band at the top or
+        // bottom of the pane and the text creeps under it, faster the
+        // further into the band it is.
+        const EDGE = 64;      // how deep the band is, in px
+        const MAX_STEP = 14;  // px a frame at the far edge of the band
+        let autoRaf = 0;
+
+        const autoScroll = () => {
+            autoRaf = 0;
+            const d = drag;
+            if (!d || !d.started) return;
+            const box = scrollBox(d.panel);
+            const y = d.lastY;
+            let dir = 0, depth = 0;
+            if (y != null) {
+                if (y < box.top + EDGE) { dir = -1; depth = (box.top + EDGE - y) / EDGE; }
+                else if (y > box.bottom - EDGE) { dir = 1; depth = (y - (box.bottom - EDGE)) / EDGE; }
+            }
+            if (dir) {
+                depth = Math.max(0, Math.min(1, depth));
+                const step = Math.max(1, Math.round(MAX_STEP * depth));
+                if (box.el) box.el.scrollTop += dir * step;
+                else window.scrollBy(0, dir * step);
+                // The scroll event repaints the range; at the end of the
+                // passage there is none to fire, but there is nothing to
+                // move either.
+            }
+            autoRaf = requestAnimationFrame(autoScroll);
+        };
+        const stopAutoScroll = () => {
+            if (autoRaf) { cancelAnimationFrame(autoRaf); autoRaf = 0; }
+        };
+
         const rectOf = (el) => {
             try { return el && el.getBoundingClientRect ? el.getBoundingClientRect() : null; }
             catch (e) { return null; }
@@ -9126,6 +9299,7 @@ class StepInterfaceDOM {
             if (ev.cancelable) ev.preventDefault();
             d.lastY = ev.clientY;
             paint(d);
+            if (d.started && !autoRaf) autoRaf = requestAnimationFrame(autoScroll);
         }, true);
 
         // Held down over a scrolling page: the words move under the pointer, so
@@ -9141,6 +9315,7 @@ class StepInterfaceDOM {
         const finish = () => {
             const d = drag;
             drag = null;
+            stopAutoScroll();
             if (!d) return;
             if (!d.started) return; // a press, not a drag: not ours to end
             release(d);
@@ -9148,12 +9323,31 @@ class StepInterfaceDOM {
         document.addEventListener("pointerup", finish, true);
         document.addEventListener("pointercancel", finish, true);
 
+        // The keyboard scrolls the drag too: arrows a line, Page Up/Down a
+        // screen. For a touchpad, which cannot scroll while its button is
+        // held (see autoScroll above), this is the way to move the text.
         // Escape abandons the range and lights nothing.
         document.addEventListener("keydown", (ev) => {
             if (!drag || !drag.started) return;
-            if (ev.key !== "Escape") return;
-            clear(drag);
-            drag = null;
+            if (ev.key === "Escape") {
+                clear(drag);
+                drag = null;
+                stopAutoScroll();
+                return;
+            }
+            if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+            let span = 0;
+            if (ev.key === "PageDown") span = 0.85;
+            else if (ev.key === "PageUp") span = -0.85;
+            else if (ev.key === "ArrowDown") span = 0.05;
+            else if (ev.key === "ArrowUp") span = -0.05;
+            if (!span) return;
+            const box = scrollBox(drag.panel);
+            const step = Math.round((box.bottom - box.top) * span);
+            if (box.el) box.el.scrollTop += step;
+            else window.scrollBy(0, step);
+            ev.preventDefault();
+            ev.stopPropagation();
         }, true);
     }
 
@@ -9484,6 +9678,22 @@ class StepInterfaceDOM {
             if (set && set.has(id)) b.setAttribute("data-hold", "1");
             else if (b.getAttribute("data-hold") === "1") b.removeAttribute("data-hold");
         });
+    }
+
+    // Which note bars are pinned. A pinned bar moves to the right-hand
+    // gutter; unpinning it (or pinning another) brings it back left. The
+    // whole set is sent every time rather than diffs: the layout pass needs
+    // all of it anyway, and a lost message must not leave a bar stranded.
+    setPinned(ids) {
+        const next = Array.isArray(ids) ? ids.map(String) : [];
+        const before = Array.isArray(window.__stepPinnedIds) ? window.__stepPinnedIds : [];
+        if (before.length === next.length && before.every((id, i) => id === next[i])) return;
+        window.__stepPinnedIds = next;
+        // Only a page that draws the other gutter cares; everywhere else this
+        // is a no-op re-injection, which changes nothing (the bars' signatures
+        // are unchanged).
+        if (window.__stepPinnedRight !== true) return;
+        try { window.__stepInjectDots && window.__stepInjectDots(); } catch (e) {}
     }
 
     barState(state) {
@@ -9902,6 +10112,9 @@ class StepInterfaceObsidian {
             try { (entry.hide || pop.hide.bind(pop))(); } catch (e) { try { pop.hide(); } catch (e2) {} }
             // Narrow the bars in the same tick the popover goes away.
             this._syncBarHold();
+            // A closing box does NOT put its bar back: the mark the pin made
+            // outlives the box, which is the whole point — the reader closes
+            // the note and its bar stays on the right, read.
             // The lit passage follows the bar that lit it, on this same tick.
             this._restoreHighlight();
             if (entry.anchorEl && entry.anchorEl.parentNode) entry.anchorEl.remove();
@@ -9918,6 +10131,50 @@ class StepInterfaceObsidian {
                 // the next click inside it. Give focus back straight away.
                 this._focusPage();
             }
+        };
+        // Which note bars are marked read — pinned, and so drawn in the
+        // right-hand gutter. The marks accumulate: pinning a second bar does
+        // not take the first one's mark away, so a passage read straight
+        // through leaves a stack of bars on the right. A mark only comes off
+        // when that bar is clicked again (or the note goes away), never when
+        // its box is merely closed.
+        //
+        // Only the pin, never a hover: a hover is a glance at a bar under the
+        // pointer, not a note the reader has been into.
+        this._pinnedBarIds = () => {
+            const set = this._barReadIds();
+            return Array.from(set);
+        };
+        // The marks live on the plugin, not here: a second pane, or a page
+        // built after this one, must be told about every bar already read.
+        this._barReadIds = () => {
+            if (!(this.plugin._barReadIds instanceof Set)) {
+                this.plugin._barReadIds = new Set(this.plugin._barReadIds || []);
+            }
+            return this.plugin._barReadIds;
+        };
+        // Mark a bar read (pinned) or drop the mark (the bar clicked again).
+        // Ids are all the page needs, and it only has one gutter per id, so
+        // the set is deliberately not per-page.
+        this._setBarRead = (id, on) => {
+            if (!id || id === "__STEPOVF__") return;
+            const set = this._barReadIds();
+            if (set.has(id) === !!on) return;
+            if (on) set.add(id);
+            else set.delete(id);
+            this._syncPinnedBars();
+        };
+        // The page is told the whole set every time, not a diff: a lost
+        // message must not leave a bar stranded in the wrong gutter.
+        this._syncPinnedBars = () => {
+            const ids = this._pinnedBarIds();            // Kept on the plugin so a page can be told as it is built, not
+            // only when the pin changes.
+            this.plugin._pinnedBarIds = ids;
+            const wv = this._barWebview;
+            if (!wv || !wv.executeJavaScript) return;
+            try {
+                wv.executeJavaScript(`window.__stepSetPinned && window.__stepSetPinned(${JSON.stringify(ids)})`).catch(() => {});
+            } catch (e) {}
         };
         // Keep the guest's widened bars in step with the open popovers.
         this._syncBarHold = () => {
@@ -10336,7 +10593,13 @@ class StepInterfaceObsidian {
                 return;
             }
             if (this._pinnedPop && this._pinnedPop.id === hit.id) {
-                // second click on the same bar unpins and closes
+                // Second click on the same bar unpins and closes — and, since a
+                // pin is what marked it read, drops the mark: the bar goes back
+                // to the left gutter and is an ordinary bar again. This is the
+                // only way a mark is removed short of the note going away, so
+                // closing a box (its X, Escape, or another bar's pin) never
+                // un-reads what has been read.
+                this._setBarRead(hit.id, false);
                 closePinned();
                 closeHover();
                 return;
@@ -11346,7 +11609,12 @@ class StepInterfaceObsidian {
                 // Wider References row becomes — can edit and delete it without
                 // having to work them out again.
                 notePath: info.path || sourcePath,
-                canon: info.ownCanon || info.parentCanon || info.refRaw || ""
+                canon: info.ownCanon || info.parentCanon || info.refRaw || "",
+                // Opened by clicking a bar in the gutter, so its note owns a
+                // bar — which is what "move the pinned bar to the right" acts
+                // on. A note opened from a Wider References row has no bar of
+                // its own and must not be mistaken for one.
+                fromBar: true
             };
 
             entry.goToNote = goToNote;
@@ -11359,6 +11627,19 @@ class StepInterfaceObsidian {
             else this._hoverPop = entry;
             this._barWebview = webviewEl;
             this._syncBarHold();
+            // Pinning a bar is what marks it read. The mark goes in as the
+            // slot is set, so that a pin made while another note was pinned
+            // (that note's bar staying marked, its box retired) leaves both
+            // bars on the right and only one box on screen.
+            //
+            // Only a bar of its own: a note opened from a Wider References
+            // row has no bar, and the grey lane is a list, not a note.
+            if (pinned && entry.fromBar) this._setBarRead(entry.id, true);
+            // A pinned bar is lifted into the right-hand gutter (when the
+            // setting asks for it), so the reader can see which notes they
+            // have opened. Sent after the slot is set, so the page is told
+            // about the pin that now stands.
+            if (pinned) this._syncPinnedBars();
             body.style.maxHeight = "30vh";
             // Width hugs the content; height is a fixed length, scrolled
             // inside. Pinned and unpinned are the same size.

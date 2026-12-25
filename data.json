@@ -62,12 +62,12 @@
   },
   "popoutVisiblePassages": true,
   "alwaysOpenNewStepTab": false,
-  "movePinnedBarsRight": true,
+  "movePinnedBarsRight": false,
   "lastAddDest": {
-    "kind": "list",
-    "path": "Second Brain/Bible/Big Idea & Takeaway.md"
+    "kind": "folder",
+    "path": "Second Brain/Atoms"
   },
-  "lastNotePath": "Second Brain/Bible/Big Idea & Takeaway.md",
+  "lastNotePath": "Second Brain/Bible/Day of the LORD.md",
   "noteLinesColour": "#226b37",
   "autoSyncOnNavigation": false,
   "autoCloseSearchPanel": false,

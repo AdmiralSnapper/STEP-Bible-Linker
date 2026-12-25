@@ -3214,6 +3214,15 @@ class StepBibleSearchModal extends Modal {
                     label.style.cssText =
                         "flex:1 1 auto;min-width:0;font-size:13px;line-height:1.35;" +
                         "white-space:normal;overflow-wrap:anywhere;";
+                    // What the row is — a folder or a list — sits at the far
+                    // right, so the name is still read first and the kind is
+                    // there when it's wanted.
+                    const kindTag = row.createEl("span");
+                    kindTag.className = "step-dest-kind";
+                    kindTag.setText(o.kind === "folder" ? "Folder" : "List");
+                    kindTag.style.cssText =
+                        "flex:0 0 auto;margin-left:8px;font-size:11px;line-height:1.35;" +
+                        "color:var(--text-muted);white-space:nowrap;";
                     row.addEventListener("mousedown", (ev) => ev.preventDefault()); // keep the input's focus
                     row.addEventListener("click", () => { selectRow(i); input.focus(); });
                     rows.push(row);
@@ -3650,7 +3659,7 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
                     let req = null;
                     try { req = JSON.parse(msg.slice(addPrefix.length)); } catch (e) { req = null; }
                     const refs = (req && Array.isArray(req.refs)) ? req.refs : [];
-                    const prefill = refs.map(r => this.canonToDisplayRef(r)).join(", ");
+                    const prefill = this.formatCanonRefs(refs);
                     new StepBibleSearchModal(this.app, this, prefill, "add", refs).open();
                     return;
                 }
@@ -3742,17 +3751,25 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
             }
         });
 
-        // The second half of the modal: file a note for a reference. It never
-        // reads the STEP page's selection — the chip in the STEP page does that.
+        // The second half of the modal: file a note for a reference. With a
+        // passage highlighted in a STEP pane — ordinary text selection, a
+        // word or a whole verse, partly or fully — the verses it covers are
+        // the reference. The STEP pane is a webview with its own selection,
+        // so it is asked directly; the pane in front is asked first.
         this.addCommand({
             id: "step-add-note",
             name: "Add STEP Note…",
-            callback: () => {
+            callback: async () => {
                 const { MarkdownView } = require("obsidian");
                 let prefill = "";
+                let refs = null;
                 const activeView = this.app.workspace.getActiveViewOfType(MarkdownView);
                 if (activeView?.editor) prefill = activeView.editor.getSelection() || "";
-                new StepBibleSearchModal(this.app, this, prefill, "add").open();
+                if (!prefill) {
+                    refs = await this.selectedStepRefs();
+                    if (refs.length) prefill = this.formatCanonRefs(refs);
+                }
+                new StepBibleSearchModal(this.app, this, prefill, "add", refs).open();
             }
         });
 
@@ -3867,6 +3884,33 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
             return el.offsetParent !== null || el.offsetParent === undefined;
         });
         return onScreen[0] || leaves[0];
+    }
+
+    // The verses the reader has highlighted in a STEP pane, in reading
+    // order. A highlight that covers a verse only in part counts for that
+    // verse. The page answers for itself (StepInterfaceDOM.selectedRefs)
+    // because its selection is not the Obsidian window's.
+    async selectedStepRefs() {
+        const leaves = this.app.workspace.getLeavesOfType("webviewer").filter(l => this.isStepLeaf(l));
+        if (!leaves.length) return [];
+        // The pane in front first, then any other: a selection can outlive
+        // the focus moving to another pane.
+        const active = this.app.workspace.activeLeaf;
+        const ordered = leaves.includes(active)
+            ? [active].concat(leaves.filter(l => l !== active))
+            : leaves;
+        for (const leaf of ordered) {
+            const wv = leaf?.view?.webview;
+            if (!wv || typeof wv.executeJavaScript !== "function") continue;
+            try {
+                const refs = await wv.executeJavaScript(
+                    "(window.__stepDOM && typeof window.__stepDOM.selectedRefs === 'function')"
+                    + " ? window.__stepDOM.selectedRefs() : []"
+                );
+                if (Array.isArray(refs) && refs.length) return refs;
+            } catch (e) { }
+        }
+        return [];
     }
 
     async isLocalStepRunning() {
@@ -4179,6 +4223,118 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
     // "John.3.16" -> "John 3:16", for inserting into a note.
     canonToDisplayRef(canon) {
         try { return this.urlRef_displayRef(canon); } catch (e) { return canon; }
+    }
+
+    // A list of canonical references as the reader should see it, with
+    // consecutive verses in the same chapter collapsed into one range:
+    // ["Romans.5.1","Romans.5.2","Romans.5.3"] -> "Romans 5:1-3".
+    // References that are not single verses (or a same-chapter range) are
+    // shown as they come.
+    formatCanonRefs(canons) {
+        const list = Array.isArray(canons) ? canons : [];
+        const singles = [];
+        const seenSingles = new Set();
+        const others = [];
+        const addSingle = (s) => { if (!seenSingles.has(s)) { seenSingles.add(s); singles.push(s); } };
+        for (const c of list) {
+            const raw = normaliseRefRange(String(c == null ? "" : c).trim());
+            if (!raw) continue;
+            const parts = raw.split("-");
+            const a = parts[0].split(".");
+            if (parts.length > 1) {
+                const b = parts[1].split(".");
+                const from = parseInt(a[2], 10);
+                const to = parseInt(b[2], 10);
+                if (a.length === 3 && b.length === 3 && a[0] === b[0] && a[1] === b[1]
+                    && isFinite(from) && isFinite(to) && to >= from) {
+                    for (let v = from; v <= to; v++) addSingle(`${a[0]}.${a[1]}.${v}`);
+                    continue;
+                }
+                others.push(raw);
+                continue;
+            }
+            addSingle(raw);
+        }
+        // Canonical order, so a selection picked out of order still collapses.
+        const ordOf = (s) => {
+            try { const b = canonBounds(s); return b ? b.start : Infinity; } catch (e) { return Infinity; }
+        };
+        singles.sort((x, y) => ordOf(x) - ordOf(y));
+
+        // Walk the verses in order, as either verse runs or whole chapters.
+        // A chapter covered from its first verse to its last becomes a
+        // chapter reference on its own: "Romans 5", not "Romans 5:1-20".
+        const tokens = [];
+        let i = 0;
+        const verseOf = (s) => {
+            const p = s.split(".");
+            if (p.length !== 3 || !/^\d+$/.test(p[1]) || !/^\d+$/.test(p[2])) return null;
+            return { book: p[0], chap: p[1], v: parseInt(p[2], 10), vs: p[2] };
+        };
+        while (i < singles.length) {
+            const cur = verseOf(singles[i]);
+            if (!cur) { tokens.push({ raw: singles[i] }); i++; continue; }
+            let maxV = null;
+            try { maxV = BibleInformation.getMaxVerse(cur.book, parseInt(cur.chap, 10)); } catch (e) { maxV = null; }
+            if (maxV && cur.v === 1) {
+                const whole = [];
+                let j = i;
+                while (j < singles.length && whole.length < maxV) {
+                    const t = verseOf(singles[j]);
+                    if (!t || t.book !== cur.book || t.chap !== cur.chap) break;
+                    if (t.v !== whole.length + 1) break;
+                    whole.push(singles[j]);
+                    j++;
+                }
+                if (maxV === whole.length) {
+                    tokens.push({ book: cur.book, chap: cur.chap });
+                    i = j;
+                    continue;
+                }
+            }
+            // Otherwise: a run of consecutive verses in this chapter.
+            const vs = [cur];
+            let j = i + 1;
+            while (j < singles.length) {
+                const t = verseOf(singles[j]);
+                if (!t || t.book !== cur.book || t.chap !== cur.chap) break;
+                if (t.v !== vs[vs.length - 1].v + 1) break;
+                vs.push(t);
+                j++;
+            }
+            tokens.push({
+                book: cur.book, chap: cur.chap,
+                from: vs[0].vs, to: vs[vs.length - 1].vs,
+            });
+            i = j;
+        }
+
+        // Consecutive whole chapters of one book join into a chapter range.
+        const out = [];
+        for (let n = 0; n < tokens.length; n++) {
+            const t = tokens[n];
+            if (t.raw) { out.push(this.canonToDisplayRef(t.raw)); continue; }
+            if (t.from === undefined) {
+                if (t.chapTo) {
+                    out.push(this.canonToDisplayRef(`${t.book}.${t.chap}-${t.book}.${t.chapTo}`));
+                    continue;
+                }
+                const next = tokens[n + 1];
+                if (next && next.from === undefined && !next.raw && !next.chapTo && next.book === t.book
+                    && parseInt(next.chap, 10) === parseInt(t.chap, 10) + 1) {
+                    tokens[n + 1] = { book: t.book, chap: t.chap, chapTo: next.chap };
+                    continue;
+                }
+                out.push(this.canonToDisplayRef(`${t.book}.${t.chap}`));
+                continue;
+            }
+            const canon = t.from === t.to
+                ? `${t.book}.${t.chap}.${t.from}`
+                : `${t.book}.${t.chap}.${t.from}-${t.book}.${t.chap}.${t.to}`;
+            out.push(this.canonToDisplayRef(canon));
+        }
+        for (const o of others) out.push(this.canonToDisplayRef(o));
+        return out.join(", ");
     }
 
     // Markdown link for a reference, in the form the scan reads back. The
@@ -7947,7 +8103,6 @@ class StepInterfaceDOM {
         try {
             this.installAliases();
             this.installHoverHooks();
-            this.installDragSelect();
             this.installObserver();
 
             if (window.__stepDotObserver) window.__stepDotObserver.disconnect();
@@ -8118,10 +8273,10 @@ class StepInterfaceDOM {
             if (!sel || !sel.rangeCount || sel.isCollapsed) return refs;
             const seen = new Set();
             (window.__stepVerses || []).forEach(v => {
-                if (!v.el || !v.canon || seen.has(v.canon)) return;
+                if (!v.verse || !v.canon || seen.has(v.canon)) return;
                 let hit = false;
                 for (let i = 0; i < sel.rangeCount && !hit; i++) {
-                    try { hit = sel.getRangeAt(i).intersectsNode(v.el); } catch (e) { hit = false; }
+                    try { hit = sel.getRangeAt(i).intersectsNode(v.verse); } catch (e) { hit = false; }
                 }
                 if (hit) { seen.add(v.canon); refs.push(v.canon); }
             });
@@ -8244,20 +8399,6 @@ class StepInterfaceDOM {
                 "  white-space: pre-line; max-width: 480px;",
                 "  padding: 8px 12px; line-height: 1.5;",
                 "  max-height: 50vh; overflow: hidden;",
-                "}",
-                // A range being dragged: the bar travels from the press to
-                // the pointer, and the verses it passes wear a wash of the
-                // same colour (the last note's), so the range reads as the
-                // note it is about to become.
-                // No transition on top/height: the bar is anchored to the
-                // text, so a scroll moves it every frame and a eased move
-                // would trail the words it points at.
-                "#step-linker-drag-bar {",
-                "  transition: opacity 0.12s ease;",
-                "}",
-                ".verse.step-drag-lit {",
-                "  background-color: color-mix(in srgb, var(--step-drag-colour, " + (window.__stepLastNoteColour || window.__stepBarColour || "#17758f") + ") 18%, transparent) !important;",
-                "  border-radius: 3px;",
                 "}"
             ].join("\n");
             document.head.appendChild(style);
@@ -8564,12 +8705,160 @@ class StepInterfaceDOM {
             }
             return { top, bottom };
         };
+        // The page's content edges in the coordinates a bar's `top` is
+        // measured in: the top and bottom of the passage container's content
+        // box, so a bar stretched to an edge runs past the text into the
+        // blank page above or below it rather than stopping at the first or
+        // last verse. The toolbar at the top of the page is not content, so
+        // the top edge is held below it when it covers the top of the
+        // passage. A fixed/sticky toolbar is anchored to the viewport; its
+        // position on the page (at scroll 0) is the viewport coordinate it
+        // has now, while an in-flow one moves with the page and takes the
+        // scroll added.
+        const pageEdges = () => {
+            const cs = getComputedStyle(cont);
+            const padT = parseFloat(cs.paddingTop) || 0;
+            const padB = parseFloat(cs.paddingBottom) || 0;
+            let top = (cont.clientTop || 0) + padT;
+            // The bottom of the container's content box. If the container
+            // itself scrolls (content taller than its box), take the bottom
+            // of the in-flow content instead. Only in-flow children are
+            // measured: the note bars are absolutely positioned, and a bar
+            // stretched to the bottom of a taller earlier layout would
+            // otherwise keep that old bottom alive in scrollHeight after
+            // the text rewraps and shrinks.
+            let bottom = cont.clientHeight - padB;
+            let flow = -Infinity;
+            const barEls = [];
+            try {
+                for (const ch of cont.children) {
+                    if (ch.classList && ch.classList.contains("step-note-bar")) { barEls.push(ch); continue; }
+                    const cr = ch.getBoundingClientRect();
+                    const cb = cr.bottom - contRect.top + cont.scrollTop;
+                    if (cb > flow) flow = cb;
+                }
+                if (flow !== -Infinity && flow > bottom) bottom = flow;
+            } catch (e) {}
+            // Does the holder scroll? Its own scroll content is taller than
+            // its box. Asked with the note bars out of the way: they are
+            // absolutely positioned, so one stretched to the bottom of an
+            // earlier, taller layout would otherwise keep that old bottom
+            // alive in scrollHeight. This is not a question of how tall the
+            // in-flow text is (a holder carries a trailing block and bottom
+            // padding of its own, so it can scroll while its text fits), and
+            // the answer must not depend on where the reader has scrolled:
+            // a bar's geometry is a fixed place in the text, and deriving
+            // it from the scroll position makes every scroll-triggered
+            // re-inject move the bar — and, by toggling the holder's
+            // overflow below, drop the reader back to the top.
+            let scrolls = false;
+            let scrollBottom = 0;
+            try {
+                if (cont !== document.body && cont.scrollHeight > cont.clientHeight + 1) {
+                    const prev = barEls.map(b => b.style.display);
+                    barEls.forEach(b => { b.style.display = "none"; });
+                    // scrollHeight covers the whole scrollable page: the top
+                    // padding, the text, the holder's trailing block and the
+                    // bottom padding.
+                    scrollBottom = cont.scrollHeight + (cont.clientTop || 0);
+                    barEls.forEach((b, i) => { b.style.display = prev[i]; });
+                    scrolls = scrollBottom > cont.clientHeight + 1;
+                }
+            } catch (e) {}
+            // The holder's content fits its box, so it is not itself the
+            // scrolling box: a bar can be drawn past the box (the holder is
+            // allowed to show that overflow below) and the page's own
+            // bottom is the bottom of the document, not of this box.
+            const fits = !scrolls;
+            // The page's own bottom edge. STEP's passage holder can end at
+            // the last verse while the page runs on below it — a stretch of
+            // blank page and the copyright footer, down to the bottom of
+            // the document — so a bar that runs off the bottom of the
+            // passage has to reach the page's bottom, not the end of the
+            // text. Measured in the same coordinates as a bar's `top`.
+            try {
+                if (scrolls) {
+                    // The reading area itself scrolls: the page carries on
+                    // below the box, and its bottom is the end of that
+                    // scroll content — a fixed place in the text, the same
+                    // wherever the reader has scrolled to.
+                    if (scrollBottom > bottom) bottom = scrollBottom;
+                } else if (cont !== document.body) {
+                    const sy = window.scrollY || document.documentElement.scrollTop || 0;
+                    const docH = Math.max(
+                        document.documentElement ? document.documentElement.scrollHeight : 0,
+                        document.body ? document.body.scrollHeight : 0);
+                    // The page's content bottom, in the same coordinates as a
+                    // bar's `top`: the end of the document, or of the visible
+                    // page area where the document itself does not scroll.
+                    let pb = Math.max(
+                        window.innerHeight - contRect.top,
+                        docH - (contRect.top + sy));
+                    // The passage's own container ends at the page edge on
+                    // a full-height layout; never run past it.
+                    const pc = cont.closest ? cont.closest(".passageContainer") : null;
+                    if (pc) {
+                        const pr = pc.getBoundingClientRect();
+                        const pcBottom = pr.bottom - contRect.top;
+                        if (pcBottom > bottom) pb = Math.min(pb, pcBottom);
+                    }
+                    // Not across the copyright line: the footer is text too.
+                    const foot = document.querySelector(".copyrightInfo, .crInfoX");
+                    if (foot) {
+                        const fr = foot.getBoundingClientRect();
+                        if (fr.height > 0) {
+                            const ftop = fr.top - contRect.top;
+                            if (ftop > bottom) pb = Math.min(pb, ftop);
+                        }
+                    }
+                    if (pb > bottom) bottom = pb;
+                }
+            } catch (e) {}
+            try {
+                const nav = document.getElementById("stepnavbar");
+                if (nav) {
+                    const ns = getComputedStyle(nav);
+                    if (ns.display !== "none" && ns.visibility !== "hidden") {
+                        const nr = nav.getBoundingClientRect();
+                        if (nr.height > 0) {
+                            const sy = window.scrollY || document.documentElement.scrollTop || 0;
+                            const fixed = ns.position === "fixed" || ns.position === "sticky";
+                            const navBottomDoc = nr.bottom + (fixed ? 0 : sy);
+                            const contTopDoc = contRect.top + sy;
+                            // No scroll added: the top edge is a fixed place
+                            // in the text, and the toolbar holding it down is
+                            // a rule about the top of the page, not about
+                            // wherever the reader has scrolled to.
+                            const navBottom = navBottomDoc - contTopDoc;
+                            if (navBottom > top) top = Math.min(navBottom, bottom);
+                        }
+                    }
+                }
+            } catch (e) {}
+            return { top: top, bottom: bottom, fits: fits };
+        };
         const paintOf = {};
+        // Measured once per packing pass rather than per bar: reading the
+        // container's content box for every bar would be one layout read per
+        // bar per pass, and the edges can only change when the layout does.
+        let edgesNow = null;
         const measureBar = (item) => {
             const b1 = boxOf(verses[item.e.min].verse);
             const b2 = boxOf(verses[item.e.max].verse);
-            const top = b1.top - contRect.top + cont.scrollTop + BAR_INSET;
-            const bottom = b2.bottom - contRect.top + cont.scrollTop - BAR_INSET;
+            let top = b1.top - contRect.top + cont.scrollTop + BAR_INSET;
+            let bottom = b2.bottom - contRect.top + cont.scrollTop - BAR_INSET;
+            // A note whose range runs past the passage shown on this page is
+            // drawn out to the content edge on that side, so it reads as
+            // continuing off the page instead of as a clipped fragment.
+            // Notes that cover the whole page and run off an end are in the
+            // overflow lane instead and never reach here; they keep the
+            // lane's bar unchanged.
+            const nb = boundsOf[item.nb];
+            if (nb) {
+                const edge = edgesNow || pageEdges();
+                if (pageStart !== null && nb.start < pageStart) top = edge.top + BAR_INSET;
+                if (pageEnd !== null && nb.end > pageEnd) bottom = edge.bottom - BAR_INSET;
+            }
             return { top: top, h: Math.max(BAR_MIN_H, bottom - top) };
         };
 
@@ -8639,8 +8928,12 @@ class StepInterfaceDOM {
                 else if (slotOf[k] > maxSlot) maxSlot = slotOf[k];
             });
         };
+        let edgesFits = true;
         const repack = () => {
+            edgesNow = pageEdges();
+            edgesFits = edgesNow.fits !== false;
             noteList.forEach(item => { paintOf[item.nb] = measureBar(item); });
+            edgesNow = null;
             packColumns();
         };
 
@@ -8691,6 +8984,24 @@ class StepInterfaceDOM {
         // Final pass, always: the columns and the boxes they were packed from
         // must agree with the width in place now.
         repack();
+
+        // A stretched bar can reach past the holder's box: the holder can
+        // end with the text while the page goes on below it. A holder that
+        // clips its own overflow would cut that bar off at the box edge, so
+        // a holder whose content fits is allowed to show overflow. Given
+        // back when nothing stretches past it (and left alone when the
+        // holder scrolls, where it is the reading area itself).
+        try {
+            if (cont && cont !== document.body) {
+                if (cont.__stepOvBase === undefined) cont.__stepOvBase = cont.style.overflowY || "";
+                const past = edgesFits && noteList.some(it => {
+                    const p = paintOf[it.nb];
+                    return p && p.top + p.h > cont.clientHeight - 0.5;
+                });
+                const want = past ? "visible" : cont.__stepOvBase;
+                if ((cont.style.overflowY || "") !== want) cont.style.overflowY = want;
+            }
+        } catch (e) {}
 
         // Asserted, not assumed: this runs on every layout (resize, reflow,
         // font load), so a crossing introduced anywhere is caught here and
@@ -9045,312 +9356,15 @@ class StepInterfaceDOM {
         this._paintLit();
     }
 
-    // Drag to pick a range.
+    // Select text to pick a range.
     //
-    // Press in the text and pull down: a bar travels from where the press
-    // was to where the pointer is, the verses the pull passes are lit, and
-    // letting go opens the Add note tab on that range. The bar wears the
-    // colour of the last note the reader was in, so it reads as the note it
-    // is about to become.
+    // The range is the browser's own text selection, untouched: press and
+    // drag wherever the I-beam lets you — sideways, across a line, across
+    // several verses, starting or ending anywhere inside a word. That is
+    // per-character, so a verse sharing a line with others (or wrapping
+    // over lines) is just as selectable as any other, which a drag driven
+    // by line-height could never do.
     //
-    // A press that never travels is not a drag and is left entirely alone,
-    // so clicking a link, reading a popover and dragging sideways to select
-    // text all behave exactly as they did before.
-    installDragSelect() {
-        if (window.__stepDragSelectBound) return;
-        window.__stepDragSelectBound = true;
-
-        const MIN_TRAVEL = 6;
-        let drag = null;
-
-        // The box whose scrolling moves this panel's text: a pane of its own
-        // when the page scrolls inside one, otherwise the window.
-        const scrollBox = (panel) => {
-            let el = (panel && panel.cont) || null;
-            if (!el || el === document.body || el === document.documentElement) {
-                const v = panel && panel.verses && panel.verses[0];
-                el = (v && v.verse) || null;
-            }
-            while (el && el !== document.body && el !== document.documentElement) {
-                try {
-                    const st = getComputedStyle(el);
-                    if (/(auto|scroll|overlay)/.test(st.overflowY) && el.scrollHeight > el.clientHeight + 1) {
-                        const r = el.getBoundingClientRect();
-                        return { el: el, top: r.top, bottom: r.bottom };
-                    }
-                } catch (e) { }
-                el = el.parentElement;
-            }
-            return { el: null, top: 0, bottom: window.innerHeight };
-        };
-
-        // Scrolling while the button is held.
-        //
-        // A mouse wheel scrolls the passage mid-drag: the browser sends wheel
-        // events and the scroll listener re-anchors the end of the range. A
-        // laptop touchpad cannot. With a button held, its two-finger scroll
-        // gesture is taken as pointer movement — the cursor just moves and no
-        // wheel event is ever produced — so there is nothing for the page to
-        // react to and nothing the page can prevent or emulate. The drag
-        // therefore scrolls itself: hold the pointer in a band at the top or
-        // bottom of the pane and the text creeps under it, faster the
-        // further into the band it is.
-        const EDGE = 64;      // how deep the band is, in px
-        const MAX_STEP = 14;  // px a frame at the far edge of the band
-        let autoRaf = 0;
-
-        const autoScroll = () => {
-            autoRaf = 0;
-            const d = drag;
-            if (!d || !d.started) return;
-            const box = scrollBox(d.panel);
-            const y = d.lastY;
-            let dir = 0, depth = 0;
-            if (y != null) {
-                if (y < box.top + EDGE) { dir = -1; depth = (box.top + EDGE - y) / EDGE; }
-                else if (y > box.bottom - EDGE) { dir = 1; depth = (y - (box.bottom - EDGE)) / EDGE; }
-            }
-            if (dir) {
-                depth = Math.max(0, Math.min(1, depth));
-                const step = Math.max(1, Math.round(MAX_STEP * depth));
-                if (box.el) box.el.scrollTop += dir * step;
-                else window.scrollBy(0, dir * step);
-                // The scroll event repaints the range; at the end of the
-                // passage there is none to fire, but there is nothing to
-                // move either.
-            }
-            autoRaf = requestAnimationFrame(autoScroll);
-        };
-        const stopAutoScroll = () => {
-            if (autoRaf) { cancelAnimationFrame(autoRaf); autoRaf = 0; }
-        };
-
-        const rectOf = (el) => {
-            try { return el && el.getBoundingClientRect ? el.getBoundingClientRect() : null; }
-            catch (e) { return null; }
-        };
-
-        // Index of the verse at y, or the nearest one when y falls between
-        // two. -1 when the panel has no measurable verse at all.
-        const verseAt = (panel, y) => {
-            let inside = -1, nearest = -1, nearestD = Infinity;
-            (panel.verses || []).forEach((v, i) => {
-                const r = rectOf(v && v.verse);
-                if (!r || r.height <= 0) return;
-                if (y >= r.top && y <= r.bottom) { if (inside < 0) inside = i; return; }
-                const d = y < r.top ? r.top - y : y - r.bottom;
-                if (d < nearestD) { nearestD = d; nearest = i; }
-            });
-            return inside >= 0 ? inside : nearest;
-        };
-
-        // A point in the text rather than on the screen: which verse, and how
-        // far down it. A screen y goes stale the instant the page scrolls
-        // under it, which is what left the bar behind when the reader scrolled
-        // mid-drag; a (verse, fraction) pair moves with the words.
-        const anchorAt = (panel, y) => {
-            const i = verseAt(panel, y);
-            if (i < 0) return null;
-            const r = rectOf(panel.verses[i] && panel.verses[i].verse);
-            if (!r || r.height <= 0) return { i: i, f: 0 };
-            return { i: i, f: Math.max(0, Math.min(1, (y - r.top) / r.height)) };
-        };
-        // Where that anchor sits on screen right now, or null if its verse has
-        // no measurable box any more (the page was re-rendered under us).
-        const anchorY = (panel, a) => {
-            if (!a) return null;
-            const r = rectOf((panel.verses[a.i] || {}).verse);
-            if (!r || r.height <= 0) return null;
-            return r.top + a.f * r.height;
-        };
-
-        // The passage panel under the press. A page can show two columns;
-        // the drag belongs to the one it started in.
-        const panelAt = (x, y) => {
-            let fallback = null;
-            for (const p of (window.__stepPanels || [])) {
-                const r = rectOf(p && p.cont);
-                if (!r || y < r.top || y > r.bottom) continue;
-                if (x >= r.left && x <= r.right) return p;
-                if (!fallback) fallback = p;
-            }
-            return fallback;
-        };
-
-        const barEl = () => {
-            let bar = document.getElementById("step-linker-drag-bar");
-            if (!bar) {
-                bar = document.createElement("div");
-                bar.id = "step-linker-drag-bar";
-                bar.style.cssText = "position:fixed;width:4px;border-radius:2px;"
-                    + "pointer-events:none;z-index:2147483645;opacity:0.85;";
-                document.body.appendChild(bar);
-            }
-            return bar;
-        };
-
-        const clearLit = (d) => {
-            (d.lit || []).forEach(it => {
-                try { it.el.classList.remove("step-drag-lit"); } catch (e) { }
-            });
-            d.lit = [];
-        };
-
-        const paint = (d) => {
-            // The start stays on the verse it was put on. The end is the text
-            // under the pointer read now, not where the pointer was when the
-            // drag began; so when a scroll moves the text under a held
-            // pointer, the range follows the words rather than the screen.
-            const e = d.lastY == null ? null : anchorAt(d.panel, d.lastY);
-            if (e) d.end = e;
-            clearLit(d);
-            const ya = anchorY(d.panel, d.start);
-            const yb = anchorY(d.panel, d.end);
-            if (ya == null || yb == null) return;
-            const a = d.start.i, b = d.end.i;
-            if (a >= 0 && b >= 0) {
-                // In canonical order: each panel's verses were sorted before
-                // its bars were measured, so an index range is a reference
-                // range.
-                for (let i = Math.min(a, b); i <= Math.max(a, b); i++) {
-                    const v = d.panel.verses[i];
-                    if (!v || !v.verse || !v.canon) continue;
-                    v.verse.classList.add("step-drag-lit");
-                    d.lit.push({ el: v.verse, canon: v.canon });
-                }
-            }
-            const bar = barEl();
-            const from = Math.min(ya, yb), to = Math.max(ya, yb);
-            bar.style.left = (Math.round(d.x0) - 12) + "px";
-            bar.style.top = Math.round(from) + "px";
-            bar.style.height = Math.max(2, Math.round(to - from)) + "px";
-        };
-
-        // Put the page back exactly as it was found.
-        const clear = (d) => {
-            clearLit(d);
-            const bar = document.getElementById("step-linker-drag-bar");
-            if (bar) bar.remove();
-            document.body.style.userSelect = "";
-            try { document.body.style.webkitUserSelect = ""; } catch (e) { }
-            document.documentElement.style.removeProperty("--step-drag-colour");
-            window.__stepDragging = false;
-        };
-
-        const release = (d) => {
-            const first = d.lit && d.lit[0];
-            const last = d.lit && d.lit[d.lit.length - 1];
-            const range = (first && last)
-                ? (first.canon === last.canon ? first.canon : first.canon + "-" + last.canon)
-                : "";
-            clear(d);
-            if (!range) return;
-            // The same message the page's own chip sends: one path into the
-            // Add note tab, so the range arrives the way a selection does.
-            try {
-                console.log("__STEPBLADDNOTE2__" + JSON.stringify({ refs: [range], range: range }));
-            } catch (e) { }
-        };
-
-        // Things that own their own press: the note bars in the gutter, the
-        // Add note chip, and any form field.
-        const ownsPress = (t) => {
-            if (!t || !t.closest) return false;
-            if (t.closest("#step-linker-drag-bar, #step-linker-addnote, .step-note-bar")) return true;
-            if (t.closest("input, textarea, select, [contenteditable='true']")) return true;
-            return false;
-        };
-
-        document.addEventListener("pointerdown", (ev) => {
-            if (ev.button !== 0 || ev.ctrlKey || ev.metaKey || ev.altKey) return;
-            if (ownsPress(ev.target)) return;
-            const panel = panelAt(ev.clientX, ev.clientY);
-            if (!panel || !panel.verses || !panel.verses.length) return;
-            if (verseAt(panel, ev.clientY) < 0) return;
-            drag = {
-                x0: ev.clientX, lastY: ev.clientY, pressY: ev.clientY,
-                start: anchorAt(panel, ev.clientY), end: null,
-                panel: panel, lit: [], started: false
-            };
-            drag.end = drag.start;
-        }, true);
-
-        document.addEventListener("pointermove", (ev) => {
-            const d = drag;
-            if (!d) return;
-            if (!d.started) {
-                const dy = Math.abs(ev.clientY - d.pressY);
-                const dx = Math.abs(ev.clientX - d.x0);
-                // Down (or up) more than sideways: a pull through the text.
-                // A sideways drag stays a text selection.
-                if (dy < MIN_TRAVEL || dy <= dx) return;
-                d.started = true;
-                window.__stepDragging = true;
-                // The browser began a selection on the press; this gesture
-                // replaces it, so drop it rather than leave half a highlight.
-                try { window.getSelection().removeAllRanges(); } catch (e) { }
-                document.body.style.userSelect = "none";
-                try { document.body.style.webkitUserSelect = "none"; } catch (e) { }
-                d.colour = window.__stepLastNoteColour || window.__stepBarColour || "#17758f";
-                document.documentElement.style.setProperty("--step-drag-colour", d.colour);
-                const bar = barEl();
-                bar.style.background = d.colour;
-            }
-            if (ev.cancelable) ev.preventDefault();
-            d.lastY = ev.clientY;
-            paint(d);
-            if (d.started && !autoRaf) autoRaf = requestAnimationFrame(autoScroll);
-        }, true);
-
-        // Held down over a scrolling page: the words move under the pointer, so
-        // the end anchor is re-read from the pointer's current position and the
-        // bar redrawn against the new geometry. Capturing is what catches the
-        // passage pane's own scroll container, not just the window — those
-        // scroll events never bubble.
-        document.addEventListener("scroll", () => {
-            if (!drag || !drag.started) return;
-            paint(drag);
-        }, true);
-
-        const finish = () => {
-            const d = drag;
-            drag = null;
-            stopAutoScroll();
-            if (!d) return;
-            if (!d.started) return; // a press, not a drag: not ours to end
-            release(d);
-        };
-        document.addEventListener("pointerup", finish, true);
-        document.addEventListener("pointercancel", finish, true);
-
-        // The keyboard scrolls the drag too: arrows a line, Page Up/Down a
-        // screen. For a touchpad, which cannot scroll while its button is
-        // held (see autoScroll above), this is the way to move the text.
-        // Escape abandons the range and lights nothing.
-        document.addEventListener("keydown", (ev) => {
-            if (!drag || !drag.started) return;
-            if (ev.key === "Escape") {
-                clear(drag);
-                drag = null;
-                stopAutoScroll();
-                return;
-            }
-            if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
-            let span = 0;
-            if (ev.key === "PageDown") span = 0.85;
-            else if (ev.key === "PageUp") span = -0.85;
-            else if (ev.key === "ArrowDown") span = 0.05;
-            else if (ev.key === "ArrowUp") span = -0.05;
-            if (!span) return;
-            const box = scrollBox(drag.panel);
-            const step = Math.round((box.bottom - box.top) * span);
-            if (box.el) box.el.scrollTop += step;
-            else window.scrollBy(0, step);
-            ev.preventDefault();
-            ev.stopPropagation();
-        }, true);
-    }
-
     // The page's own light: a plain note bar under the pointer. Held apart
     // from the host's list and merged at paint time, so hovering one bar
     // never clears a pinned note's underline (or a hovered link's wash).
@@ -9809,9 +9823,9 @@ class StepInterfaceDOM {
         window.__stepBarHoverHook = true;
         let lastHover = null;
         document.addEventListener("mousemove", (e) => {
-            // A range drag owns the pointer: no bar may arm, widen or report
-            // while the reader is pulling a selection down the text.
-            if (window.__stepDragging) return;
+            // A button held is a selection being made: no bar may arm,
+            // widen or report while the reader drags through the text.
+            if (e.buttons & 1) return;
             const hit = window.__stepBarAt
                 ? window.__stepBarAt(e.clientX, e.clientY) : null;
             // Widening is armed here, from the same hit that is reported to

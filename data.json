@@ -64,10 +64,10 @@
   "alwaysOpenNewStepTab": false,
   "movePinnedBarsRight": false,
   "lastAddDest": {
-    "kind": "folder",
-    "path": "Second Brain/Atoms"
+    "kind": "list",
+    "path": "Second Brain/Bible/Messiah.md"
   },
-  "lastNotePath": "Second Brain/Bible/Day of the LORD.md",
+  "lastNotePath": "Second Brain/Bible/Messiah.md",
   "noteLinesColour": "#226b37",
   "autoSyncOnNavigation": false,
   "autoCloseSearchPanel": false,
@@ -83,5 +83,5 @@
     "ESV"
   ],
   "lastSyncedServerMode": true,
-  "searchModalSettingsOpen": true
+  "searchModalSettingsOpen": false
 }

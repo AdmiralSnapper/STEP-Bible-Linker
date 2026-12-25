@@ -2586,6 +2586,73 @@ class StepBibleSearchModal extends Modal {
         return local.length !== currentLocal.length || local.some((v, i) => v !== currentLocal[i]);
     }
 
+    // Switch tab, keeping whatever is in the reference box: what was typed to
+    // search for is the same reference a note would be for.
+    setMode(mode) {
+        const next = mode === "add" ? "add" : "open";
+        if (next === this.mode) return;
+        const input = this.contentEl ? this.contentEl.querySelector("input") : null;
+        if (input) this.prefill = input.value || "";
+        this.mode = next;
+        this.onOpen();
+    }
+
+    // MODAL HOTKEYS ============================================================================
+    // Obsidian's keymap reads keys for the open modal from the modal's own
+    // scope, so a command's global hotkey never sees them. A document
+    // keydown listener does not help either: Obsidian's keymap listens on
+    // window first and consumes the key there. So the hotkeys are registered
+    // on this modal's scope, taken from the commands' own hotkeys (the
+    // user's assignments, else their defaults) — the commands stay the ones
+    // already in place, and running one executes it by id. Only the two
+    // commands that open this modal are registered: Open STEP Reference and
+    // Add STEP Note. With the modal up, the first switches to the search
+    // tab, the second to the add-note tab (see the commands themselves);
+    // already on that tab does nothing. No other hotkey is touched.
+    _registerHotkeys() {
+        this._unregisterHotkeys();
+        const scope = this.scope;
+        const commands = this.app.commands && this.app.commands.commands;
+        if (!scope || typeof scope.register !== "function" || !commands) return;
+        const hm = this.app.hotkeyManager;
+        for (const suffix of ["step-bible-search", "step-add-note"]) {
+            // Obsidian stores a plugin's commands under "<plugin id>:<id>".
+            const id = this.plugin._commandId(suffix);
+            if (!id || !commands[id]) continue;
+            let hotkeys = null;
+            try {
+                if (hm && typeof hm.getHotkeys === "function") hotkeys = hm.getHotkeys(id);
+                if ((!hotkeys || !hotkeys.length) && hm && typeof hm.getDefaultHotkeys === "function") {
+                    hotkeys = hm.getDefaultHotkeys(id);
+                }
+            } catch (e) { hotkeys = null; }
+            if (!hotkeys || !hotkeys.length) hotkeys = commands[id].hotkeys;
+            if (!hotkeys || !hotkeys.length) continue;
+            for (const hk of hotkeys) {
+                if (!hk || typeof hk.key !== "string") continue;
+                // Scope.register takes the key as typed: lowercase for letters.
+                const key = hk.key.length === 1 ? hk.key.toLowerCase() : hk.key;
+                let reg = null;
+                try {
+                    reg = scope.register(Array.isArray(hk.modifiers) ? hk.modifiers : [], key, () => {
+                        try { this.app.commands.executeCommandById(id); } catch (e) { /* nothing to run */ }
+                        return false;
+                    });
+                } catch (e) { reg = null; }
+                if (reg) this._hotkeyRegs.push(reg);
+            }
+        }
+    }
+
+    _unregisterHotkeys() {
+        const regs = this._hotkeyRegs || [];
+        const scope = this.scope;
+        for (const r of regs) {
+            try { if (scope && typeof scope.unregister === "function") scope.unregister(r); } catch (e) { /* gone */ }
+        }
+        this._hotkeyRegs = [];
+    }
+
     // The place picked last is where the next note goes by default. A folder
     // is remembered by its path, a list by its file; the "new note" row has
     // neither, so it is remembered by kind alone. Nothing is written unless it
@@ -2699,6 +2766,8 @@ class StepBibleSearchModal extends Modal {
     onOpen() {
         const { contentEl } = this;
         if (this._stopAddFocus) this._stopAddFocus();
+        // The plugin keeps the open modal so a command can drive it (switch tab).
+        this.plugin._stepModal = this;
         contentEl.empty();
 
         contentEl.style.display = "flex";
@@ -2711,37 +2780,77 @@ class StepBibleSearchModal extends Modal {
         // TAB STRIP ================================================================================
         // The two things the modal does. Switching re-renders in place; nothing
         // is remembered between opens, so the command you used decides the tab.
+        // A tab strip, not two buttons: each tab is short, icon-only, and
+        // sits on the line under it. The active tab is drawn in the modal's
+        // own background and overlaps the line, so it reads as joined to the
+        // pane below.
         const tabStrip = contentEl.createEl("div");
         tabStrip.style.display = "flex";
-        tabStrip.style.gap = "4px";
+        tabStrip.style.alignItems = "flex-end";
+        tabStrip.style.gap = "3px";
         tabStrip.style.borderBottom = "1px solid var(--background-modifier-border)";
-        tabStrip.style.paddingBottom = "8px";
+        tabStrip.style.paddingBottom = "0";
 
-        const makeTab = (label, mode) => {
-            const b = tabStrip.createEl("button", { text: label });
+        const makeTab = (label, mode, icon, fallback) => {
+            const b = tabStrip.createEl("button");
             b.tabIndex = -1;
-            b.style.flex = "1";
-            b.style.padding = "6px 10px";
-            b.style.fontSize = "12px";
-            b.style.fontWeight = "bold";
-            b.style.borderRadius = "4px";
+            b.setAttribute("aria-label", label);
+            b.setAttribute("title", label);
+            b.style.flex = "0 0 auto";
+            b.style.display = "flex";
+            b.style.alignItems = "center";
+            b.style.justifyContent = "center";
+            b.style.height = "28px";
+            b.style.padding = "0 14px";
+            b.style.borderRadius = "6px 6px 0 0";
             b.style.cursor = "pointer";
-            b.style.border = "none";
             b.style.userSelect = "none";
+            b.style.boxShadow = "none";
+            b.style.transition = "background-color 0.15s ease, color 0.15s ease";
             const active = this.mode === mode;
-            b.style.backgroundColor = active ? "var(--interactive-accent)" : "var(--background-secondary)";
-            b.style.color = active ? "var(--text-on-accent)" : "var(--text-muted)";
+            // A tab that is part of the pane: same background as the modal,
+            // full-width border on the other three sides, none below.
+            b.style.border = "1px solid var(--background-modifier-border)";
+            b.style.borderBottom = "none";
+            b.style.marginBottom = active ? "-1px" : "0";
+            b.style.backgroundColor = active ? "var(--background-primary)" : "transparent";
+            b.style.color = active ? "var(--text-normal)" : "var(--text-muted)";
+            if (active) {
+                // Hidden line under the tab: the tab's own bottom edge is
+                // painted in the modal background over the strip's border.
+                b.style.borderBottom = "1px solid var(--background-primary)";
+            }
+            let drew = false;
+            try {
+                setIcon(b, icon);
+                drew = !!b.querySelector("svg");
+            } catch (e) { drew = false; }
+            if (!drew) b.createEl("span", { text: fallback });
+            const svg = b.querySelector("svg");
+            if (svg) {
+                svg.style.width = "15px";
+                svg.style.height = "15px";
+                svg.style.display = "block";
+            }
             b.onmousedown = (e) => e.preventDefault();
+            b.onmouseenter = () => {
+                if (this.mode === mode) return;
+                b.style.backgroundColor = "var(--background-modifier-hover)";
+                b.style.color = "var(--text-normal)";
+            };
+            b.onmouseleave = () => {
+                if (this.mode === mode) return;
+                b.style.backgroundColor = "transparent";
+                b.style.color = "var(--text-muted)";
+            };
             b.onclick = (e) => {
                 e.preventDefault();
-                if (this.mode === mode) return;
-                this.mode = mode;
-                this.onOpen();
+                this.setMode(mode);
             };
             return b;
         };
-        makeTab("Open reference", "open");
-        makeTab("Add note", "add");
+        makeTab("Open reference", "open", "search", "\u2315");
+        makeTab("Add note", "add", "sticky-note", "\u270e");
         const inputRow = contentEl.createEl("div");
         inputRow.style.display = "flex";
         inputRow.style.alignItems = "center";
@@ -3475,10 +3584,16 @@ class StepBibleSearchModal extends Modal {
         } else {
             input.focus();
         }
+
+        // The hotkeys of the two commands in place, on this modal's scope
+        // (see _registerHotkeys).
+        this._registerHotkeys();
     }
 
     onClose() {
         if (this._stopAddFocus) this._stopAddFocus();
+        this._unregisterHotkeys();
+        if (this.plugin._stepModal === this) this.plugin._stepModal = null;
         if (!this._changesCommitted && this.hasAnyDraftChanges()) {
             new Notice("Changes not committed");
         }
@@ -3493,6 +3608,19 @@ class StepBibleSearchModal extends Modal {
 module.exports = class StepBibleLinkerPlugin extends Plugin {
     /** @type {StepBibleLinkerSettings} */
     settings;
+
+    // Obsidian files a plugin's commands under "<plugin id>:<id>", so the id
+    // handed to addCommand is not the key in app.commands.commands. Resolve a
+    // command by its short id: with the plugin's own prefix, else as given,
+    // else any command ending in ":<short id>".
+    _commandId(suffix) {
+        const all = (this.app && this.app.commands && this.app.commands.commands) || {};
+        const pid = this.manifest && this.manifest.id;
+        if (pid && all[pid + ":" + suffix]) return pid + ":" + suffix;
+        if (all[suffix]) return suffix;
+        const match = Object.keys(all).find((k) => k.endsWith(":" + suffix));
+        return match || null;
+    }
 
     async onload() {
         // "[[" in a note draft completes to a vault file.
@@ -3732,6 +3860,9 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
             id: "step-bible-search",
             name: "Open STEP Reference…",
             callback: () => {
+                // The modal is already open (the hotkey pressed with the caret
+                // in one of its boxes): switch to its search tab.
+                if (this._stepModal) { this._stepModal.setMode("open"); return; }
                 const { MarkdownView } = require("obsidian");
 
                 let prefill = "";
@@ -3760,6 +3891,8 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
             id: "step-add-note",
             name: "Add STEP Note…",
             callback: async () => {
+                // As above: switch the open modal to its add-note tab.
+                if (this._stepModal) { this._stepModal.setMode("add"); return; }
                 const { MarkdownView } = require("obsidian");
                 let prefill = "";
                 let refs = null;

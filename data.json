@@ -18,6 +18,9 @@
   "listDefaultSources": {
     "Day of the LORD": ""
   },
+  "listTemplates": {
+    "Big Idea & Takeaway": "Second Brain/Templates/Big Idea & Takeaway Template.md"
+  },
   "noteOpenModes": {},
   "listShowPassage": {
     "Big Idea": false,
@@ -37,6 +40,7 @@
     "Big Idea & Takeaway": false
   },
   "noteTypesFolder": "Second Brain/Bible",
+  "templateDateFormat": "DD/MM/YYYY",
   "folderSettings": {
     "Second Brain/Atoms": {
       "mainPassage": false,
@@ -65,9 +69,9 @@
   "movePinnedBarsRight": false,
   "lastAddDest": {
     "kind": "list",
-    "path": "Second Brain/Bible/Messiah.md"
+    "path": "Second Brain/Bible/Big Idea & Takeaway.md"
   },
-  "lastNotePath": "Second Brain/Bible/Messiah.md",
+  "lastNotePath": "Second Brain/Bible/Big Idea & Takeaway.md",
   "noteLinesColour": "#226b37",
   "autoSyncOnNavigation": false,
   "autoCloseSearchPanel": false,
@@ -83,5 +87,5 @@
     "ESV"
   ],
   "lastSyncedServerMode": true,
-  "searchModalSettingsOpen": false
+  "searchModalSettingsOpen": true
 }

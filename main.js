@@ -18,6 +18,12 @@ const LOCAL_STEP_BASE = "http://localhost:8989/";
 // vault-wide bar colour any more.
 const FALLBACK_BAR_COLOUR = "#17758f";
 
+// The formats {{date}} and {{time}} in a template are written with when
+// nothing more specific is set. Declared here because DEFAULT_SETTINGS uses
+// the date one.
+const TEMPLATE_DATE_DEFAULT = "DD/MM/YYYY";
+const TEMPLATE_TIME_DEFAULT = "HH:mm";
+
 /** @type {StepBibleLinkerSettings} */
 const DEFAULT_SETTINGS = {
     globalVersions: ["ESV", "THOT", "SBLG"],
@@ -27,6 +33,10 @@ const DEFAULT_SETTINGS = {
     // with this source in their heading, unless the editor changes it.
     // Keyed by the list file's basename, like typedColours.
     listDefaultSources: {},
+    // A list file's template: the note whose text a new section filed into
+    // that list starts its body with (the heading stays the section's own).
+    // Keyed by basename; the value is the template note's vault path.
+    listTemplates: {},
     // Where a list's note editor opens: "popout" (its own window) or "tab"
     // (an ordinary tab in the main window). Keyed by the list file's
     // basename, like typedColours. A list with no entry opens a popout.
@@ -45,6 +55,12 @@ const DEFAULT_SETTINGS = {
     // those verses.
     listScopedCrosslinks: {},
     noteTypesFolder: "",
+    // The moment format {{date}} in a template is written with. Empty falls
+    // back to the core Templates plugin's own date format, so a template
+    // reads the same however the note is made. Any moment format works
+    // ("D MMMM YYYY", "YYYY/MM/DD", ...), and {{date:FORMAT}} overrides it
+    // inline.
+    templateDateFormat: TEMPLATE_DATE_DEFAULT,
     // Per-folder settings for ordinary notes, keyed by vault folder path.
     // A note takes the settings of its closest configured ancestor folder.
     // Each entry: { colour, template, refPlacement, srcPlacement, openMode,
@@ -90,6 +106,7 @@ function barInk(hex) {
 class FolderSuggest extends AbstractInputSuggest {
     constructor(app, inputEl, onPick) {
         super(app, inputEl);
+        this._inputEl = inputEl;
         this.onPick = onPick;
     }
 
@@ -105,7 +122,7 @@ class FolderSuggest extends AbstractInputSuggest {
     }
 
     selectSuggestion(path) {
-        if (this.inputEl) this.inputEl.setValue(path);
+        writeSuggestInput(this, path);
         this.close();
         if (this.onPick) this.onPick(path);
     }
@@ -689,10 +706,28 @@ function attachInputLinkSuggest(input, app, sourcePath) {
     });
 }
 
+// AbstractInputSuggest keeps the element it was given to itself (under
+// textInputEl, and only in some versions under inputEl), so the element is
+// kept here too: picking a suggestion writes the value into this input and
+// fires "input", so the Setting's onChange saves it. Writing to
+// this.inputEl was silently skipped — the element was undefined — leaving
+// the field empty and the pick invisible.
+function writeSuggestInput(self, value) {
+    const el = self._inputEl || self.textInputEl || self.inputEl;
+    if (!el) return;
+    try {
+        if (typeof el.setValue === "function") el.setValue(value);
+        else el.value = value;
+        const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+        el.dispatchEvent(new win.Event("input", { bubbles: true }));
+    } catch (e) { /* the value is still handed to onPick */ }
+}
+
 // Suggests markdown files by path, for picking a folder's template note.
 class FileSuggest extends AbstractInputSuggest {
     constructor(app, inputEl, onPick) {
         super(app, inputEl);
+        this._inputEl = inputEl;
         this.onPick = onPick;
     }
 
@@ -709,7 +744,7 @@ class FileSuggest extends AbstractInputSuggest {
     }
 
     selectSuggestion(path) {
-        if (this.inputEl) this.inputEl.setValue(path);
+        writeSuggestInput(this, path);
         this.close();
         if (this.onPick) this.onPick(path);
     }
@@ -1269,6 +1304,99 @@ function applyNotePlacements(text, opts) {
         doc = lines.join("\n");
     }
     return doc;
+}
+
+// ---------------------------------------------------------------------------
+// Template placeholders. A template note is copied as it is, except that the
+// placeholders Obsidian's core Templates plugin understands are filled in:
+// {{date}}, {{time}}, and {{date:FORMAT}} / {{time:FORMAT}} with a moment
+// format given inline. The bare ones use this plugin's template date format
+// setting, then the Templates plugin's own date and time formats when it is
+// enabled, so a template reads the same however the note is made, and
+// Obsidian's usual defaults otherwise.
+const TEMPLATE_MONTHS = ["January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December"];
+const TEMPLATE_DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+
+// A moment format, done by hand for the common tokens. Only used when moment
+// itself is not reachable (in Obsidian it is, as window.moment).
+function simpleDateFormat(date, fmt) {
+    const pad2 = (n) => String(n).padStart(2, "0");
+    const hours = date.getHours();
+    const h12 = hours % 12 === 0 ? 12 : hours % 12;
+    const month = TEMPLATE_MONTHS[date.getMonth()];
+    const day = TEMPLATE_DAYS[date.getDay()];
+    const table = {
+        YYYY: String(date.getFullYear()),
+        YY: String(date.getFullYear()).slice(-2),
+        MMMM: month,
+        MMM: month.slice(0, 3),
+        MM: pad2(date.getMonth() + 1),
+        M: String(date.getMonth() + 1),
+        DD: pad2(date.getDate()),
+        D: String(date.getDate()),
+        dddd: day,
+        ddd: day.slice(0, 3),
+        HH: pad2(hours),
+        H: String(hours),
+        hh: pad2(h12),
+        h: String(h12),
+        mm: pad2(date.getMinutes()),
+        m: String(date.getMinutes()),
+        ss: pad2(date.getSeconds()),
+        s: String(date.getSeconds()),
+        A: hours < 12 ? "AM" : "PM",
+        a: hours < 12 ? "am" : "pm",
+    };
+    return String(fmt).replace(/\[([^\]]*)\]|YYYY|YY|MMMM|MMM|MM|M|DD|D|dddd|ddd|HH|H|hh|h|mm|m|ss|s|A|a/g,
+        (tok, esc) => (esc != null ? esc : (table[tok] != null ? table[tok] : tok)));
+}
+
+function formatTemplateDate(date, fmt) {
+    let m = null;
+    try { if (typeof window !== "undefined" && window.moment) m = window.moment; } catch (e) { m = null; }
+    if (!m) { try { m = require("moment"); } catch (e) { m = null; } }
+    if (typeof m === "function") {
+        try {
+            const out = m(date).format(fmt);
+            if (typeof out === "string") return out;
+        } catch (e) { /* fall through to the built-in formatter */ }
+    }
+    return simpleDateFormat(date, fmt);
+}
+
+function expandDatePlaceholders(text, opts) {
+    const o = opts || {};
+    const dateFormat = (o.dateFormat && String(o.dateFormat).trim()) || TEMPLATE_DATE_DEFAULT;
+    const timeFormat = (o.timeFormat && String(o.timeFormat).trim()) || TEMPLATE_TIME_DEFAULT;
+    const now = o.now instanceof Date ? o.now : new Date();
+    return String(text == null ? "" : text).replace(/\{\{\s*(date|time)\s*(?::([^{}]*))?\}\}/gi,
+        (all, kind, fmt) => {
+            const chosen = fmt != null && fmt.trim() !== ""
+                ? fmt.trim()
+                : (String(kind).toLowerCase() === "date" ? dateFormat : timeFormat);
+            return formatTemplateDate(now, chosen);
+        });
+}
+
+// A list's template is the text a new section's body starts with. The section
+// already has a heading line of its own, so a template's YAML frontmatter and
+// a leading level-1 heading are dropped: frontmatter only counts at the top of
+// a file, and a level-1 heading would split off a second section.
+function listTemplateBody(text) {
+    const lines = String(text == null ? "" : text).replace(/\r\n/g, "\n").split("\n");
+    let i = 0;
+    if (lines[0] && /^-{3,}[ \t]*$/.test(lines[0])) {
+        for (let j = 1; j < lines.length; j++) {
+            if (/^(-{3,}|\.{3,})[ \t]*$/.test(lines[j])) { i = j + 1; break; }
+        }
+    }
+    while (i < lines.length && !lines[i].trim()) i++;
+    if (i < lines.length && SECTION_HEADING_RE.test(lines[i])) {
+        i++;
+        while (i < lines.length && !lines[i].trim()) i++;
+    }
+    return lines.slice(i).join("\n").replace(/\s+$/, "");
 }
 
 // The text the popout shows for a folder-category note: the note with its
@@ -2001,6 +2129,17 @@ class StepBibleLinkerSettingTab extends PluginSettingTab {
             });
 
         new Setting(containerEl)
+            .setName("Template date format")
+            .setDesc("How {{date}} in a template is written. A moment format: DD/MM/YYYY, D MMMM YYYY, YYYY-MM-DD. Leave empty to use the core Templates plugin's format. {{date:FORMAT}} always overrides it in the template itself.")
+            .addText(text => text
+                .setPlaceholder("DD/MM/YYYY")
+                .setValue(this.plugin.settings.templateDateFormat || "")
+                .onChange(async (value) => {
+                    this.plugin.settings.templateDateFormat = value.trim();
+                    await this.plugin.saveSettings();
+                }));
+
+        new Setting(containerEl)
             .setName("Always open new STEP tab")
             .setDesc("Otherwise existing STEP tabs are reused when a passage is opened.")
             .addToggle(toggle => toggle
@@ -2063,6 +2202,9 @@ class StepBibleLinkerSettingTab extends PluginSettingTab {
             for (const name of Object.keys(this.plugin.settings.listDefaultSources || {})) {
                 if (!liveNames.has(name)) { delete this.plugin.settings.listDefaultSources[name]; pruned = true; }
             }
+            for (const name of Object.keys(this.plugin.settings.listTemplates || {})) {
+                if (!liveNames.has(name)) { delete this.plugin.settings.listTemplates[name]; pruned = true; }
+            }
             for (const name of Object.keys(this.plugin.settings.noteOpenModes || {})) {
                 if (!liveNames.has(name)) { delete this.plugin.settings.noteOpenModes[name]; pruned = true; }
             }
@@ -2117,6 +2259,7 @@ class StepBibleLinkerSettingTab extends PluginSettingTab {
                         if (f) await this.app.vault.delete(f);
                         delete this.plugin.settings.typedColours[name];
                         delete this.plugin.settings.listDefaultSources[name];
+                        delete this.plugin.settings.listTemplates[name];
                         if (this.plugin.settings.noteOpenModes) delete this.plugin.settings.noteOpenModes[name];
                         if (this.plugin.settings.listShowPassage) delete this.plugin.settings.listShowPassage[name];
                         if (this.plugin.settings.listCaretTargets) delete this.plugin.settings.listCaretTargets[name];
@@ -2208,6 +2351,29 @@ class StepBibleLinkerSettingTab extends PluginSettingTab {
                         const value = `[[${label}]]`;
                         text.setValue(value);
                         this.plugin.settings.listDefaultSources[name] = value;
+                        await this.plugin.saveSettings();
+                    });
+                });
+
+            new Setting(listPanel)
+                .setName("Template")
+                .setDesc("Text a new section starts with. {{date}} and {{time}} are filled in.")
+                .addText(text => {
+                    text
+                        .setPlaceholder("None")
+                        .setValue((this.plugin.settings.listTemplates || {})[name] || "")
+                        .onChange(async (value) => {
+                            if (!this.plugin.settings.listTemplates) this.plugin.settings.listTemplates = {};
+                            const path = value.trim();
+                            if (path) this.plugin.settings.listTemplates[name] = path;
+                            else delete this.plugin.settings.listTemplates[name];
+                            await this.plugin.saveSettings();
+                        });
+                    text.inputEl.style.width = "160px";
+                    text.inputEl.setAttribute("aria-label", "Template note");
+                    new FileSuggest(this.app, text.inputEl, async (path) => {
+                        if (!this.plugin.settings.listTemplates) this.plugin.settings.listTemplates = {};
+                        this.plugin.settings.listTemplates[name] = path;
                         await this.plugin.saveSettings();
                     });
                 });
@@ -2359,6 +2525,7 @@ class StepBibleLinkerSettingTab extends PluginSettingTab {
 
             new Setting(folderPanel)
                 .setName("Template")
+                .setDesc("{{date}} and {{time}} are filled in when the note is made.")
                 .addText(text => {
                     text
                         .setPlaceholder("None")
@@ -2735,7 +2902,7 @@ class StepBibleSearchModal extends Modal {
 
         if (!targetLeaf) {
             window.open(url, "_blank");
-            return;
+            return null;
         }
 
         const waitForWebview = () => {
@@ -2761,6 +2928,9 @@ class StepBibleSearchModal extends Modal {
         };
 
         waitForWebview();
+        // The leaf navigated (or created), so the caller can leave it out of
+        // anything it does to the other STEP panes.
+        return targetLeaf;
     }
 
     onOpen() {
@@ -3416,21 +3586,6 @@ class StepBibleSearchModal extends Modal {
             return `${LOCAL_STEP_BASE}?q=${versionPart}@reference=${urlRef}&options=GNVUH&display=COLUMN&skipwelcome`;
         };
 
-        const commitDraftAndSync = async () => {
-            const versionsChanged = isVersionsOutOfSync();
-
-            // Commit all settings directly to plugin
-            this.plugin.settings.localVersions = [...this._draftLocalVersions];
-            await this.plugin.saveSettings();
-
-            if (versionsChanged) {
-                await this.plugin.rewriteStepLinks();
-                this.plugin.settings.lastSyncedVersions = [...this.plugin.settings.localVersions];
-            }
-            await this.plugin.saveSettings();
-            new Notice("Settings updated");
-        };
-
         const resetInputState = () => {
             this._isSubmitting = false;
             contentEl.style.opacity = "1";
@@ -3463,20 +3618,32 @@ class StepBibleSearchModal extends Modal {
 
                 this._isSubmitting = true;
 
-                // 2. If NO reference but THERE ARE changes: Grey out modal until links update
+                // 2. If NO reference but THERE ARE changes: commit the versions
+                // and close at once, then the open STEP panes take the new
+                // versions (same passage), and the vault's links are rewritten
+                // last.
                 if (!inputRef) {
-                    contentEl.style.opacity = "0.5";
-                    contentEl.style.pointerEvents = "none";
-                    helperText.setText("Updating vault links...");
+                    const versionsChanged = isVersionsOutOfSync();
+                    // Commit synchronously so the reload below is built from them.
+                    this.plugin.settings.localVersions = [...this._draftLocalVersions];
+                    this._changesCommitted = true;
+                    this.close();
 
                     try {
-                        await commitDraftAndSync();
-                        this._changesCommitted = true;
-                        updateDrawerBorder();
-                        renderVersionPills();
-                    } finally {
-                        resetInputState();
+                        if (versionsChanged) {
+                            await this.plugin.reloadStepTabsForVersions(this.plugin.settings.localVersions);
+                        }
+                        await this.plugin.saveSettings();
+                        if (versionsChanged) {
+                            await this.plugin.rewriteStepLinks();
+                            this.plugin.settings.lastSyncedVersions = [...this.plugin.settings.localVersions];
+                            await this.plugin.saveSettings();
+                        }
+                        new Notice("Settings updated");
+                    } catch (e) {
+                        new Notice("Settings updated, but some updates failed");
                     }
+                    this._isSubmitting = false;
                     return;
                 }
 
@@ -3508,8 +3675,9 @@ class StepBibleSearchModal extends Modal {
                 this._changesCommitted = true;
 
                 // 1. Search & Open URL inside Obsidian tab
+                let openedLeaf = null;
                 if (url) {
-                    await this.openStepUrl(url);
+                    openedLeaf = await this.openStepUrl(url);
                 }
 
                 // 2. Close modal immediately
@@ -3519,6 +3687,10 @@ class StepBibleSearchModal extends Modal {
                 await this.plugin.saveSettings();
 
                 if (versionsChanged) {
+                    // The other open STEP panes keep their passage but take
+                    // the new versions; the pane just opened is left to the
+                    // navigation already under way.
+                    await this.plugin.reloadStepTabsForVersions(this.plugin.settings.localVersions, openedLeaf);
                     setTimeout(async () => {
                         if (versionsChanged) {
                             await this.plugin.rewriteStepLinks();
@@ -4017,6 +4189,74 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
             return el.offsetParent !== null || el.offsetParent === undefined;
         });
         return onScreen[0] || leaves[0];
+    }
+
+    // The same STEP URL with its versions block swapped for the ones given,
+    // leaving the reference and every other query parameter as the page had
+    // them. Only the q= versions are rewritten — the same shapes
+    // rewriteStepLinks handles for links in notes — and a URL carrying no
+    // versions block at all comes back unchanged.
+    stepUrlWithVersions(url, versions) {
+        if (!url || typeof url !== "string") return url;
+        const versionPart = (versions || []).map(v => `version=${v}`).join("@");
+        const versionRe = /version=[A-Za-z0-9_-]+(?:@version=[A-Za-z0-9_-]+)*/;
+        if (versionRe.test(url)) {
+            return url.replace(/version=[A-Za-z0-9_-]+(?:@version=[A-Za-z0-9_-]+)*/g, versionPart);
+        }
+        if (/q=@reference=/.test(url)) {
+            return url.replace(/q=@reference=/, versionPart ? `q=${versionPart}@reference=` : "q=@reference=");
+        }
+        // A q= that jumps straight to the reference with no versions before it.
+        if (/[?&]q=reference=/.test(url)) {
+            return url.replace(/([?&]q=)reference=/, versionPart ? `$1${versionPart}@reference=` : "$1reference=");
+        }
+        return url;
+    }
+
+    // Navigate every open STEP pane (except excludeLeaf, the one just sent to
+    // a new reference) to the passage it is showing, with the versions now in
+    // force. The pane's own location changes, so the same <webview> stays —
+    // its listeners and injected bars survive, as with goToPassage. A pane
+    // that cannot do that falls back to a fresh view state; a pane already on
+    // the new URL is left alone.
+    async reloadStepTabsForVersions(versions, excludeLeaf) {
+        const list = versions || (this.settings && this.settings.localVersions) || [];
+        let leaves = [];
+        try {
+            leaves = this.app.workspace.getLeavesOfType("webviewer") || [];
+        } catch (e) { return 0; }
+        let count = 0;
+        for (const leaf of leaves) {
+            if (!leaf || leaf === excludeLeaf || !this.isStepLeaf(leaf)) continue;
+            const wv = leaf?.view?.webview;
+            const current = leaf?.view?.url || wv?.getURL?.() || "";
+            const next = this.stepUrlWithVersions(current, list);
+            if (!next || next === current) continue;
+
+            let done = false;
+            if (wv && wv.isConnected && typeof wv.executeJavaScript === "function") {
+                try {
+                    await wv.executeJavaScript(
+                        `(function(){ try { location.href = ${JSON.stringify(next)}; } catch (e) {} return true; })()`);
+                    done = true;
+                } catch (e) { /* fall through to the leaf path */ }
+            }
+            if (!done && typeof leaf.setViewState === "function") {
+                try {
+                    await leaf.setViewState({
+                        type: "webviewer",
+                        active: leaf === this.app.workspace.activeLeaf,
+                        state: { url: next }
+                    });
+                    const fresh = leaf.view?.webview;
+                    if (fresh && typeof this.attachWebviewListeners === "function") {
+                        this.attachWebviewListeners(fresh);
+                    }
+                } catch (e) { /* leave the pane as it is */ }
+            }
+            if (done || next === (leaf?.view?.url || leaf?.view?.webview?.getURL?.() || "")) count++;
+        }
+        return count;
     }
 
     // The verses the reader has highlighted in a STEP pane, in reading
@@ -4547,6 +4787,64 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
         return dir ? `${dir}/Untitled ${Date.now()}.md` : `Untitled ${Date.now()}.md`;
     }
 
+    // The note a template setting points at. The setting holds a vault path,
+    // but a path typed by hand may have no ".md", a leading slash, Windows
+    // slashes, different case, or only the note's name — all of which are
+    // still that note, so each is tried before giving up.
+    templateFileFor(path) {
+        const raw = String(path == null ? "" : path).trim().replace(/^["']|["']$/g, "")
+            .replace(/\\/g, "/").replace(/^\.?\/+/, "").replace(/\/+$/, "");
+        if (!raw) return null;
+        const vault = this.app.vault;
+        const isMd = (f) => !!f && (f.extension === "md" || /\.md$/i.test(f.path || ""));
+        const name = raw.replace(/\.md$/i, "");
+        for (const t of [raw, name + ".md"]) {
+            const f = vault.getAbstractFileByPath(t);
+            if (isMd(f) && !isDraftFilePath(f.path)) return f;
+        }
+        const files = typeof vault.getMarkdownFiles === "function" ? vault.getMarkdownFiles() : [];
+        const low = name.toLowerCase();
+        let hit = files.find(f => f.path.toLowerCase() === low + ".md");
+        if (hit) return hit;
+        // Typed without its folder: a path that ends with what was typed,
+        // then the name alone — when the name is unique, that note.
+        hit = files.find(f => f.path.toLowerCase().endsWith("/" + low + ".md"));
+        if (hit) return hit;
+        const base = low.split("/").pop();
+        const byName = files.filter(f => f.basename.toLowerCase() === base);
+        if (byName.length === 1) return byName[0];
+        return files.find(f => f.basename.toLowerCase() === base) || null;
+    }
+
+    // The date and time formats {{date}} and {{time}} in a template are
+    // written with. The date format comes from this plugin's own setting
+    // when it is set (DD/MM/YYYY by default), then from the core Templates
+    // plugin's format when that is enabled, and Obsidian's defaults last.
+    templateDateFormats() {
+        let dateFormat = "";
+        let timeFormat = "";
+        try {
+            const own = this.settings && typeof this.settings.templateDateFormat === "string"
+                ? this.settings.templateDateFormat.trim() : "";
+            if (own) dateFormat = own;
+        } catch (e) { /* fall through */ }
+        try {
+            const core = this.app.internalPlugins && typeof this.app.internalPlugins.getPluginById === "function"
+                ? this.app.internalPlugins.getPluginById("templates") : null;
+            const options = (core && core.instance && (core.instance.options || core.instance.data)) || null;
+            if (options) {
+                if (!dateFormat && typeof options.dateFormat === "string" && options.dateFormat.trim()) {
+                    dateFormat = options.dateFormat.trim();
+                }
+                if (typeof options.timeFormat === "string") timeFormat = options.timeFormat;
+            }
+        } catch (e) { /* use the defaults */ }
+        return {
+            dateFormat: dateFormat.trim() || TEMPLATE_DATE_DEFAULT,
+            timeFormat: timeFormat.trim() || TEMPLATE_TIME_DEFAULT,
+        };
+    }
+
     // Add a note for the given canonical references into one of the configured
     // folders, or into a list note.
     //
@@ -4596,7 +4894,29 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
         // Whatever the user typed in the editor, placed after the heading
         // rather than pushed into the heading itself.
         const typed = String(body || "").replace(/\s+$/, "");
-        const withBody = (head) => (typed ? head + "\n\n" + typed : head);
+        // A list's template is the text a new section's body starts with. The
+        // heading stays the section's own — the template fills the text under
+        // it and nothing else — and its date placeholders are filled in here,
+        // once, so the section keeps the date it was made.
+        let listTemplateText = "";
+        if (dest && dest.kind === "list" && dest.file) {
+            const listName = String(dest.file).split("/").pop().replace(/\.md$/i, "");
+            const tplPath = (this.settings.listTemplates || {})[listName];
+            if (tplPath) {
+                const tf = this.templateFileFor(tplPath);
+                if (tf) {
+                    try { listTemplateText = listTemplateBody(await this.app.vault.read(tf)); }
+                    catch (e) { listTemplateText = ""; }
+                    if (listTemplateText) {
+                        listTemplateText = expandDatePlaceholders(listTemplateText, this.templateDateFormats());
+                    }
+                }
+            }
+        }
+        const withBody = (head) => {
+            const bodyText = [listTemplateText, typed].filter(Boolean).join("\n\n");
+            return bodyText ? head + "\n\n" + bodyText : head;
+        };
 
         if (dest && dest.kind === "list") {
             const heading = sectionHeadingLine(links, headingTitle, sourceText);
@@ -4629,8 +4949,11 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
         const srcPlacement = placementOf(fs.srcPlacement, DEFAULT_SRC_PLACEMENT);
         let content = "";
         if (fs.template) {
-            const tf = this.app.vault.getAbstractFileByPath(fs.template);
+            const tf = this.templateFileFor(fs.template);
             if (tf) { try { content = await this.app.vault.read(tf); } catch (e) { content = ""; } }
+            // {{date}} / {{time}} in the template are filled in at creation,
+            // once: the note keeps the date it was made.
+            if (content) content = expandDatePlaceholders(content, this.templateDateFormats());
         }
         content = applyNotePlacements(content, {
             refPlacement,
@@ -7014,6 +7337,9 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
         }
         if (!this.settings.listDefaultSources || typeof this.settings.listDefaultSources !== "object") {
             this.settings.listDefaultSources = {};
+        }
+        if (!this.settings.listTemplates || typeof this.settings.listTemplates !== "object") {
+            this.settings.listTemplates = {};
         }
         if (!this.settings.noteOpenModes || typeof this.settings.noteOpenModes !== "object") {
             this.settings.noteOpenModes = {};

@@ -18,6 +18,335 @@ const LOCAL_STEP_BASE = "http://localhost:8989/";
 // vault-wide bar colour any more.
 const FALLBACK_BAR_COLOUR = "#17758f";
 
+// HIGHLIGHT SPEC ================================================================
+// A reference link can carry, hidden in its URL fragment, which words of its
+// passage to mark: "#h1-3,4ESV" is words 1 to 3 and word 4 of the reference
+// in the ESV; "#h1-3ESV,5-6KJV" holds two versions' marks at once. Words are
+// numbered continuously over the whole reference from 1, counting the words
+// of the passage text. A group with no version ("#h2,5") applies to every
+// version. The fragment is never sent to the server: STEP ignores it.
+
+const HL_FRAGMENT_RE = /#h([0-9A-Za-z,\-]+)\s*$/;
+const HL_TOKEN_RE = /^(\d+)(?:-(\d+))?([A-Za-z][A-Za-z0-9_]*)?$/;
+// The light grey the popouts and the note editor mark a few words with:
+// faint and transparent, so the words stay plainly readable.
+const HL_WORD_STYLE = "background-color:rgba(190,190,190,0.10);border-radius:3px;box-decoration-break:clone;-webkit-box-decoration-break:clone;";
+
+// "#h1-3,4ESV" / a whole URL with that fragment -> [{version, ranges}] or null.
+// Ranges are inclusive [from, to] word numbers, in reading order.
+function parseHighlightSpec(text) {
+    const raw = String(text == null ? "" : text);
+    let m = raw.match(HL_FRAGMENT_RE);
+    if (!m) {
+        // A link target may have its fragment written percent-encoded
+        // (%23h1-3%2CESV): read it decoded rather than missing it.
+        try { m = decodeURIComponent(raw).match(HL_FRAGMENT_RE); } catch (e) { m = null; }
+    }
+    if (!m) return null;
+    const groups = [];
+    let pending = [];
+    let sawAnything = false;
+    for (const token of m[1].split(",")) {
+        const t = HL_TOKEN_RE.exec(token.trim());
+        if (!t) return null;
+        const from = parseInt(t[1], 10);
+        const to = t[2] !== undefined ? parseInt(t[2], 10) : from;
+        if (!(from > 0) || to < from) return null;
+        pending.push([from, to]);
+        sawAnything = true;
+        if (t[3]) {
+            groups.push({ version: t[3], ranges: pending });
+            pending = [];
+        }
+    }
+    if (pending.length) groups.push({ version: "", ranges: pending });
+    return sawAnything ? groups : null;
+}
+
+// The fragment text for a spec, e.g. "#h1-3,4ESV,5-6KJV".
+function serializeHighlightSpec(groups) {
+    const parts = [];
+    for (const g of groups || []) {
+        const ranges = (g && g.ranges) || [];
+        ranges.forEach((r, i) => {
+            let s = r[0] === r[1] ? String(r[0]) : `${r[0]}-${r[1]}`;
+            if (i === ranges.length - 1 && g.version) s += g.version;
+            parts.push(s);
+        });
+        if (!ranges.length && g && g.version) parts.push(g.version);
+    }
+    return parts.length ? "#h" + parts.join(",") : "";
+}
+
+// The ranges that apply to one version: every unversioned group plus the
+// group(s) naming this version. Null when the spec names other versions only
+// — the caller then marks the whole verse(s) instead.
+function highlightSpecForVersion(groups, version) {
+    if (!groups || !groups.length) return null;
+    const want = String(version == null ? "" : version).toLowerCase();
+    let out = [];
+    let matched = false;
+    for (const g of groups) {
+        const gv = String(g.version || "").toLowerCase();
+        if (!gv || gv === want) {
+            matched = true;
+            out = out.concat(g.ranges || []);
+        }
+    }
+    if (!matched) return null;
+    return out.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+}
+
+// Every word number the spec names, whatever version it belongs to.
+function allHighlightRanges(groups) {
+    let out = [];
+    for (const g of groups || []) out = out.concat(g.ranges || []);
+    return out;
+}
+
+function stripHighlightFragment(url) {
+    return String(url == null ? "" : url).replace(HL_FRAGMENT_RE, "");
+}
+
+// The URL with its "#h..." fragment swapped for this spec (or removed when
+// there is none). Any other fragment is left as it was.
+function withHighlightSpec(url, groups) {
+    const base = stripHighlightFragment(url);
+    const frag = serializeHighlightSpec(groups);
+    return frag ? base + frag : base;
+}
+
+// A link's display text carries a trailing "*" when the link marks a
+// highlighted passage: "Genesis 1:1*". The star is display only — every
+// lookup reads the URL — so the parsing side strips it (stripHighlightStar).
+function withHighlightStar(label, on) {
+    const base = String(label == null ? "" : label).replace(/\*+\s*$/g, "").replace(/\s+$/, "");
+    return on ? base + "*" : base;
+}
+function stripHighlightStar(label) {
+    return String(label == null ? "" : label).replace(/\*+\s*$/g, "");
+}
+
+// Sort and coalesce overlapping or touching ranges into one list.
+function collapseHighlightRanges(ranges) {
+    const list = (ranges || [])
+        .map((r) => [parseInt(r[0], 10), parseInt(r[1], 10)])
+        .filter((r) => r[0] > 0 && r[1] >= r[0])
+        .sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    const out = [];
+    for (const r of list) {
+        const last = out[out.length - 1];
+        if (last && r[0] <= last[1] + 1) last[1] = Math.max(last[1], r[1]);
+        else out.push([r[0], r[1]]);
+    }
+    return out;
+}
+
+// Drop every range (whatever version it names) that overlaps the words
+// [from, to]: a click on a marked block takes that mark off the link again.
+// A group left with no ranges goes with it, so an emptied spec serialises to
+// no fragment at all (and the link's "*" comes off).
+function removeHighlightWords(groups, from, to) {
+    const a = parseInt(from, 10);
+    const b = parseInt(to, 10);
+    if (!(a > 0) || !(b >= a)) return (groups || []).slice();
+    const out = [];
+    for (const g of groups || []) {
+        const keep = (g.ranges || []).filter((r) => !(r[0] <= b && r[1] >= a));
+        if (keep.length) out.push({ version: g.version || "", ranges: keep });
+    }
+    return out;
+}
+
+// The spec's groups with ranges added for a version — added alongside what
+// that version already has (the link then carries them comma delimited), not
+// replacing it. Overlapping or touching ranges become one.
+function mergeHighlightGroups(groups, version, ranges) {
+    const v = String(version == null ? "" : version);
+    const out = [];
+    let hit = false;
+    for (const g of groups || []) {
+        if (String(g.version || "").toLowerCase() === v.toLowerCase()) {
+            hit = true;
+            const all = (g.ranges || []).concat(ranges || []);
+            const collapsed = collapseHighlightRanges(all);
+            if (collapsed.length) out.push({ version: g.version || v, ranges: collapsed });
+        } else out.push({ version: g.version || "", ranges: (g.ranges || []).slice() });
+    }
+    if (!hit && ranges && ranges.length) {
+        const collapsed = collapseHighlightRanges(ranges);
+        if (collapsed.length) out.push({ version: v, ranges: collapsed });
+    }
+    return out;
+}
+
+// The versions a STEP URL names, in order ("?q=version=ESV@version=THOT@...").
+function versionsOfUrl(url) {
+    const out = [];
+    const s = String(url == null ? "" : url);
+    const re = /version=([A-Za-z0-9_-]+)/g;
+    let m;
+    while ((m = re.exec(s)) !== null) out.push(m[1]);
+    return out;
+}
+
+function firstVersionOfUrl(url) {
+    const v = versionsOfUrl(url);
+    return v.length ? v[0] : "";
+}
+
+// The words of a piece of text, as the pieces a word number counts: runs
+// of letters and digits, an apostrophe inside a word kept with it ("God's"
+// is one word). Punctuation around a word is not part of the count.
+// The same reading is used in the page (StepInterfaceDOM._verseWords).
+const HL_WORD_SOURCE = "[\\p{L}\\p{N}]+(?:['\\u2019][\\p{L}\\p{N}]+)*";
+function highlightWordCount(text) {
+    const m = String(text == null ? "" : text).match(new RegExp(HL_WORD_SOURCE, "gu"));
+    return m ? m.length : 0;
+}
+
+// Wrap `text` for display with its marked words in a light grey span.
+// `wordStart` is the 1-based number of the text's first word over the whole
+// reference. With no spec nothing is marked; with a spec naming another
+// version only, the verse(s) whose words the spec names are marked whole.
+// A run of marked words is one span — one continuous block with the words
+// and the spaces and punctuation between them — not one span per word.
+// `escape` turns text into HTML (identity when the caller inserts raw).
+function highlightMarkup(text, wordStart, groups, version, escape) {
+    const esc = escape || ((s) => s);
+    const t = String(text == null ? "" : text);
+    const count = highlightWordCount(t);
+    const spanEnd = wordStart + count - 1;
+    if (!groups || !groups.length || !count) return { html: esc(t), count };
+    let ranges = highlightSpecForVersion(groups, version);
+    let whole = false;
+    if (!ranges) {
+        const all = allHighlightRanges(groups);
+        whole = all.some((r) => r[0] <= spanEnd && r[1] >= wordStart);
+        if (!whole) return { html: esc(t), count };
+    }
+    // Each block says which words it covers, so a click on it can take
+    // exactly those words off the link.
+    const mark = (s, a, b) => `<span class="step-hl-word" data-hl-a="${a}" data-hl-b="${b}" style="${HL_WORD_STYLE}">${esc(s)}</span>`;
+    if (whole) return { html: mark(t, wordStart, spanEnd), count };
+    const re = new RegExp(HL_WORD_SOURCE, "gu");
+    let out = "";
+    let last = 0;
+    let wi = wordStart;
+    // The run being collected: where it starts in `t`, where it ends, and
+    // whether it is open. Consecutive marked words merge into one run.
+    let runStart = -1;
+    let runEnd = -1;
+    let runFrom = 0;
+    let runTo = 0;
+    const flush = () => {
+        if (runStart < 0) return;
+        out += esc(t.slice(last, runStart));
+        out += mark(t.slice(runStart, runEnd), runFrom, runTo);
+        last = runEnd;
+        runStart = -1;
+        runEnd = -1;
+    };
+    let m;
+    while ((m = re.exec(t)) !== null) {
+        const hit = ranges.some((r) => wi >= r[0] && wi <= r[1]);
+        if (hit) {
+            if (runStart < 0) { runStart = m.index; runFrom = wi; }
+            runEnd = m.index + m[0].length;
+            runTo = wi;
+        } else {
+            flush();
+        }
+        wi++;
+    }
+    flush();
+    out += esc(t.slice(last));
+    return { html: out, count };
+}
+
+// The words of a passage text element a selection covers, as inclusive word
+// ranges numbered from 1 over the whole text, or null when the selection
+// covers no word. A word partly selected counts (the whole word is named).
+// The text is read word for word in document order, counting the same words
+// highlightMarkup numbers; the verse label (<strong>) is not passage text.
+function highlightSelectionRanges(container) {
+    if (!container) return null;
+    const doc = container.ownerDocument || document;
+    let sel = null;
+    try { sel = doc.getSelection ? doc.getSelection() : null; } catch (e) { sel = null; }
+    if (!sel || !sel.rangeCount || sel.isCollapsed) return null;
+    const ranges = [];
+    for (let i = 0; i < sel.rangeCount; i++) {
+        try { ranges.push(sel.getRangeAt(i).cloneRange()); } catch (e) { /* skip */ }
+    }
+    if (!ranges.length) return null;
+    // Each verse is its own paragraph (a direct child of the container), so
+    // a word's block says which verse it belongs to.
+    const blockOf = (el) => {
+        let cur = el;
+        while (cur && cur.parentElement && cur.parentElement !== container) cur = cur.parentElement;
+        if (!cur || cur === container || !cur.parentElement) return container;
+        const tag = String(cur.tagName || "").toUpperCase();
+        return (tag === "P" || tag === "DIV") ? cur : container;
+    };
+    const words = [];
+    const blocks = [];
+    const walker = doc.createTreeWalker(container, NodeFilter.SHOW_TEXT, null);
+    const re = new RegExp(HL_WORD_SOURCE, "gu");
+    let node;
+    while ((node = walker.nextNode())) {
+        const parent = node.parentElement;
+        if (parent && parent.closest && parent.closest("strong")) continue;
+        const text = node.nodeValue || "";
+        const block = parent ? blockOf(parent) : container;
+        re.lastIndex = 0;
+        let m;
+        while ((m = re.exec(text)) !== null) {
+            const wr = doc.createRange();
+            wr.setStart(node, m.index);
+            wr.setEnd(node, m.index + m[0].length);
+            const hit = ranges.some((s) => {
+                try {
+                    // compareBoundaryPoints(START_TO_END, s) compares this
+                    // range's end with s's start, and END_TO_START compares
+                    // this range's start with s's end: they overlap when the
+                    // first is after s's start and the second before s's end.
+                    return wr.compareBoundaryPoints(Range.START_TO_END, s) > 0
+                        && wr.compareBoundaryPoints(Range.END_TO_START, s) < 0;
+                } catch (e) { return false; }
+            });
+            words.push(hit);
+            blocks.push(block);
+        }
+    }
+    // A verse whose every word is selected is not a granular highlight: the
+    // selection is just that verse (or those verses) whole, which the
+    // reference already names. Only the words of a partly selected verse
+    // are marked — so whole verses are dropped here, and a selection of
+    // complete verses only yields nothing at all.
+    const totals = new Map();
+    words.forEach((hit, i) => {
+        const b = blocks[i];
+        const t = totals.get(b) || { all: 0, hit: 0 };
+        t.all++;
+        if (hit) t.hit++;
+        totals.set(b, t);
+    });
+    const wholeVerse = (b) => { const t = totals.get(b); return !!t && t.all > 0 && t.hit === t.all; };
+    const out = [];
+    let any = false;
+    words.forEach((hit, i) => {
+        if (!hit) return;
+        if (wholeVerse(blocks[i])) return;
+        any = true;
+        const n = i + 1;
+        const last = out[out.length - 1];
+        if (last && n === last[1] + 1) last[1] = n;
+        else out.push([n, n]);
+    });
+    return any ? out : null;
+}
+
 // The formats {{date}} and {{time}} in a template are written with when
 // nothing more specific is set. Declared here because DEFAULT_SETTINGS uses
 // the date one.
@@ -45,6 +374,10 @@ const DEFAULT_SETTINGS = {
     // Keyed by basename; an absent entry means shown. Turned off, the editor
     // is just its bar and the note: nothing about the note changes.
     listShowPassage: {},
+    // Whether a list's notes made from a STEP text selection record the
+    // words selected ("granular selection") in the reference link's hidden
+    // #h fragment. Keyed by basename; an absent entry means on.
+    listGranularSelection: {},
     // Where the caret starts when a list's note editor opens: "title",
     // "ref", "source" or "text". Keyed by basename; absent means the title.
     listCaretTargets: {},
@@ -186,9 +519,11 @@ function sectionHeadingLine(links, title, source) {
 // The reference a link target carries, e.g. "Numbers.22.22" from
 // "...&reference=Numbers.22.22&options=...". Null when the link has none.
 function refFromLinkTarget(target) {
-    const at = String(target || "").indexOf("reference=");
+    // A #h... highlight fragment is not part of the reference.
+    const t = String(target || "").replace(HL_FRAGMENT_RE, "");
+    const at = t.indexOf("reference=");
     if (at < 0) return null;
-    let raw = String(target).slice(at + "reference=".length).split("&")[0].trim();
+    let raw = t.slice(at + "reference=".length).split("&")[0].trim();
     try { raw = decodeURIComponent(raw); } catch (e) { /* as written */ }
     return raw || null;
 }
@@ -304,7 +639,7 @@ async function sectionHeadingFor(app, info, fallbackPath) {
         // it was written in is the parent, and that is the heading to land on.
         const wantRaw = String(info.parentCanon || info.ownCanon || info.refRaw || "").trim();
         const want = wantRaw ? (canonBoundsOfBarRef(wantRaw) || canonBounds(wantRaw)) : null;
-        const wantText = String(info.refText || "").replace(/[\[\]]/g, "").trim();
+        const wantText = stripHighlightStar(String(info.refText || "").replace(/[\[\]]/g, "")).trim();
         // Index is the section's position among the file's "#" headings, which
         // is what reading mode needs: it renders one h1 per section, in order.
         const out = (sec, i) => ({ path: file.path, line: sec.line, heading: sec.heading, index: i, count: secs.length });
@@ -1227,17 +1562,18 @@ function refRawFromValue(value) {
     return `${base}-${right}`;
 }
 
-// The references a line carries, as STEP links — { raw, text } each.
+// The references a line carries, as STEP links — { raw, text, url, hl } each.
+// `url` is the whole link target (which may carry the hidden #h highlight
+// fragment) and `hl` that fragment parsed, when there is one.
 function refsInLine(line) {
     const out = [];
     for (const m of String(line == null ? "" : line).matchAll(/\[([^\]]+)\]\(([^)]*reference=[^)]*)\)/g)) {
-        let raw = m[2].trim();
-        try { raw = decodeURIComponent(raw); } catch (e) { /* as written */ }
-        const at = raw.indexOf("reference=");
-        if (at < 0) continue;
-        const value = raw.slice(at + "reference=".length).split("&")[0].trim();
+        const url = m[2].trim();
+        let decoded = url;
+        try { decoded = decodeURIComponent(url); } catch (e) { /* as written */ }
+        const value = refFromLinkTarget(decoded);
         if (!value) continue;
-        out.push({ raw: value, text: String(m[1] || "").trim() });
+        out.push({ raw: value, text: String(m[1] || "").trim(), url, hl: parseHighlightSpec(decoded) });
     }
     return out;
 }
@@ -1957,6 +2293,40 @@ function canonBounds(range) {
     };
     return { start: ord(a, false), end: ord(b, true) };
 }
+
+// The verses a reference covers, one canonical "Book.Chapter.Verse" each, in
+// reading order: "Romans.5.1-3" -> three verses, "Romans.5" -> the whole
+// chapter, "Romans.5-6" -> both. Empty when the reference cannot be read or
+// would name more than a selection ever could (a whole book and more).
+function verseCanonsOfRef(ref) {
+    const s = normaliseRefRange(String(ref == null ? "" : ref).trim());
+    if (!s) return [];
+    const parts = s.split("-");
+    const a = parts[0].split(".");
+    const b = (parts[1] || parts[0]).split(".");
+    const book = a[0] || "";
+    const ch1 = parseInt(a[1], 10);
+    if (!book || !(ch1 > 0)) return [];
+    const ch2 = parseInt(b[1], 10) || ch1;
+    if (ch2 < ch1) return [];
+    const maxV = (ch) => {
+        try { const n = BibleInformation.getMaxVerse(book, ch); return n > 0 ? n : 0; } catch (e) { return 0; }
+    };
+    const firstV = a.length >= 3 ? (parseInt(a[2], 10) || 1) : 1;
+    const lastMax = maxV(ch2);
+    if (!lastMax) return [];
+    const lastV = b.length >= 3 ? (parseInt(b[2], 10) || lastMax) : lastMax;
+    const out = [];
+    for (let ch = ch1; ch <= ch2; ch++) {
+        const n = maxV(ch);
+        if (!n) continue;
+        const from = ch === ch1 ? firstV : 1;
+        const to = ch === ch2 ? lastV : n;
+        for (let v = from; v <= to; v++) out.push(`${book}.${ch}.${v}`);
+        if (out.length > 4000) return [];
+    }
+    return out;
+}
 // A bar's data-ref is "<canon of its first verse>..<canon of its last>".
 // canonBounds reads a range from a single "-", so turn the ".." form into
 // one before measuring it.
@@ -2208,6 +2578,9 @@ class StepBibleLinkerSettingTab extends PluginSettingTab {
             for (const name of Object.keys(this.plugin.settings.noteOpenModes || {})) {
                 if (!liveNames.has(name)) { delete this.plugin.settings.noteOpenModes[name]; pruned = true; }
             }
+            for (const name of Object.keys(this.plugin.settings.listGranularSelection || {})) {
+                if (!liveNames.has(name)) { delete this.plugin.settings.listGranularSelection[name]; pruned = true; }
+            }
         }
         if (pruned) this.plugin.saveSettings();
 
@@ -2264,6 +2637,7 @@ class StepBibleLinkerSettingTab extends PluginSettingTab {
                         if (this.plugin.settings.listShowPassage) delete this.plugin.settings.listShowPassage[name];
                         if (this.plugin.settings.listCaretTargets) delete this.plugin.settings.listCaretTargets[name];
                         if (this.plugin.settings.listScopedCrosslinks) delete this.plugin.settings.listScopedCrosslinks[name];
+                        if (this.plugin.settings.listGranularSelection) delete this.plugin.settings.listGranularSelection[name];
                         await this.plugin.saveSettings();
                         this.plugin.refreshNoteDots();
                         this.display();
@@ -2295,6 +2669,18 @@ class StepBibleLinkerSettingTab extends PluginSettingTab {
                         else this.plugin.settings.listShowPassage[name] = false;
                         await this.plugin.saveSettings();
                         this.plugin.refreshNoteBars();
+                    }));
+
+            new Setting(listPanel)
+                .setName("Granular selection")
+                .setDesc("When a note is made from a STEP text selection, record the words selected, not just the verses.")
+                .addToggle(toggle => toggle
+                    .setValue((this.plugin.settings.listGranularSelection || {})[name] !== false)
+                    .onChange(async (value) => {
+                        if (!this.plugin.settings.listGranularSelection) this.plugin.settings.listGranularSelection = {};
+                        if (value) delete this.plugin.settings.listGranularSelection[name];
+                        else this.plugin.settings.listGranularSelection[name] = false;
+                        await this.plugin.saveSettings();
                     }));
 
             new Setting(listPanel)
@@ -2496,6 +2882,16 @@ class StepBibleLinkerSettingTab extends PluginSettingTab {
                         fs.showPassage = value;
                         await this.plugin.saveSettings();
                         this.plugin.refreshNoteBars();
+                    }));
+
+            new Setting(folderPanel)
+                .setName("Granular selection")
+                .setDesc("When a note is made from a STEP text selection, record the words selected, not just the verses.")
+                .addToggle(toggle => toggle
+                    .setValue(fs.granularSelection !== false)
+                    .onChange(async (value) => {
+                        fs.granularSelection = value;
+                        await this.plugin.saveSettings();
                     }));
 
             new Setting(folderPanel)
@@ -2726,13 +3122,18 @@ class StepBibleLinkerSettingTab extends PluginSettingTab {
 class StepBibleSearchModal extends Modal {
     // mode: "open" searches for a reference and opens it in STEP.
     //       "add"  files a note for a reference.
-    constructor(app, plugin, prefill = "", mode = "open", refs = null) {
+    constructor(app, plugin, prefill = "", mode = "open", refs = null, hl = null) {
         super(app);
         this.plugin = plugin;
         this.prefill = prefill;
         this.mode = mode === "add" ? "add" : "open";
         // Canonical references carried over from the STEP page's chip.
         this.refs = Array.isArray(refs) ? refs.slice() : null;
+        // The words a selection in the STEP page covered (see the chip):
+        // [{version, canon, words: [[from,to]], count}] — kept until the note
+        // is written, which turns them into the #h fragment, if the list or
+        // folder being filed into has "Granular selection" on.
+        this.hl = Array.isArray(hl) && hl.length ? hl : null;
         this._dest = null;
         this._destSearch = null;
         this._isSubmitting = false;
@@ -2861,8 +3262,17 @@ class StepBibleSearchModal extends Modal {
         this._isSubmitting = true;
         const dest = this._dest;
         const track = {};
+        // Granular selection: the words picked out in STEP are written onto
+        // the reference link, unless the list or folder this note is filed
+        // into has it turned off. It is the chip's selection only — the note
+        // editor's own Highlight button is unaffected.
+        const hlOpts = {};
+        if (this.hl && this.hl.length && this.plugin.granularSelectionForDest(dest)) {
+            const byRef = this.plugin.highlightByRefForSelection(canons, this.hl);
+            if (byRef) hlOpts.highlightByRef = byRef;
+        }
         try {
-            const path = await this.plugin.addNote(canons, dest, "", { track, ensureLink: true, allowUnanchored: true });
+            const path = await this.plugin.addNote(canons, dest, "", { track, ensureLink: true, allowUnanchored: true, ...hlOpts });
             if (!path) return;
             this.rememberAddDest(dest);
             this._changesCommitted = true;
@@ -3959,8 +4369,13 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
                     let req = null;
                     try { req = JSON.parse(msg.slice(addPrefix.length)); } catch (e) { req = null; }
                     const refs = (req && Array.isArray(req.refs)) ? req.refs : [];
+                    // The words the selection covered, verse by verse: only the
+                    // numbered chip sends them (a chip from an older build has
+                    // none), and only when it was the chip that was pressed —
+                    // not a shortcut, which never carries a selection.
+                    const hl = (req && Array.isArray(req.hl)) ? req.hl : null;
                     const prefill = this.formatCanonRefs(refs);
-                    new StepBibleSearchModal(this.app, this, prefill, "add", refs).open();
+                    new StepBibleSearchModal(this.app, this, prefill, "add", refs, hl).open();
                     return;
                 }
                 if (msg.startsWith("__STEPBARCLICK__")) {
@@ -4068,13 +4483,16 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
                 const { MarkdownView } = require("obsidian");
                 let prefill = "";
                 let refs = null;
+                let hl = null;
                 const activeView = this.app.workspace.getActiveViewOfType(MarkdownView);
                 if (activeView?.editor) prefill = activeView.editor.getSelection() || "";
                 if (!prefill) {
-                    refs = await this.selectedStepRefs();
+                    const sel = await this.selectedStepSelection();
+                    refs = sel.refs;
+                    hl = sel.hl;
                     if (refs.length) prefill = this.formatCanonRefs(refs);
                 }
-                new StepBibleSearchModal(this.app, this, prefill, "add", refs).open();
+                new StepBibleSearchModal(this.app, this, prefill, "add", refs, hl).open();
             }
         });
 
@@ -4263,9 +4681,15 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
     // order. A highlight that covers a verse only in part counts for that
     // verse. The page answers for itself (StepInterfaceDOM.selectedRefs)
     // because its selection is not the Obsidian window's.
-    async selectedStepRefs() {
+    // The verses a selection in a STEP pane covers, and the words it covered:
+    // { refs, hl }, both empty when there is no selection. The page answers
+    // for itself (StepInterfaceDOM.rememberedSelection): the live selection
+    // when there is one, else the last one it kept — pressing a shortcut can
+    // drop the selection before the page is asked.
+    async selectedStepSelection() {
+        const empty = { refs: [], hl: null };
         const leaves = this.app.workspace.getLeavesOfType("webviewer").filter(l => this.isStepLeaf(l));
-        if (!leaves.length) return [];
+        if (!leaves.length) return empty;
         // The pane in front first, then any other: a selection can outlive
         // the focus moving to another pane.
         const active = this.app.workspace.activeLeaf;
@@ -4276,14 +4700,21 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
             const wv = leaf?.view?.webview;
             if (!wv || typeof wv.executeJavaScript !== "function") continue;
             try {
-                const refs = await wv.executeJavaScript(
-                    "(window.__stepDOM && typeof window.__stepDOM.selectedRefs === 'function')"
-                    + " ? window.__stepDOM.selectedRefs() : []"
+                const res = await wv.executeJavaScript(
+                    "(window.__stepDOM && typeof window.__stepDOM.rememberedSelection === 'function')"
+                    + " ? window.__stepDOM.rememberedSelection() : null"
                 );
-                if (Array.isArray(refs) && refs.length) return refs;
+                if (res && Array.isArray(res.refs) && res.refs.length) {
+                    return { refs: res.refs, hl: Array.isArray(res.hl) && res.hl.length ? res.hl : null };
+                }
             } catch (e) { }
         }
-        return [];
+        return empty;
+    }
+
+    async selectedStepRefs() {
+        const sel = await this.selectedStepSelection();
+        return sel.refs;
     }
 
     async isLocalStepRunning() {
@@ -4549,7 +4980,8 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
         return null;
     }
     url_urlRef(url) {
-        const match = url.match(/reference=([^&]+)/);
+        // A #h... highlight fragment is never part of the reference.
+        const match = String(url == null ? "" : url).match(/reference=([^#&]+)/);
         if (!match) return null;
 
         const raw = decodeURIComponent(match[1]).trim();
@@ -4713,8 +5145,259 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
     // Markdown link for a reference, in the form the scan reads back. The
     // wrapping parentheses match what the Link/Unlink command writes, so a
     // note made here toggles off with the same command.
-    refMarkdown(canon) {
-        return `([${this.canonToDisplayRef(canon)}](${this.urlRef_url(canon)}))`;
+    refMarkdown(canon, groups) {
+        const url = this.urlRef_url(canon);
+        const has = !!(groups && groups.length);
+        // A link that marks words says so in its text too: "Genesis 1:1*".
+        const label = withHighlightStar(this.canonToDisplayRef(canon), has);
+        return `([${label}](${has ? withHighlightSpec(url, groups) : url}))`;
+    }
+
+    // Whether a note filed into this destination records the words a
+    // selection in STEP covers (its "Granular selection" setting). On unless
+    // turned off; a list is keyed by its file's basename, a folder by its
+    // configured folder path, the same as its other settings.
+    granularSelectionForDest(dest) {
+        if (!dest) return true;
+        if (dest.kind === "list") {
+            const base = String(dest.file || "").split("/").pop().replace(/\.md$/i, "");
+            return (this.settings.listGranularSelection || {})[base] !== false;
+        }
+        return this.folderSettingsForDir((dest && dest.path) || "").granularSelection !== false;
+    }
+
+    // The #h groups for the references a note is being written for, from the
+    // words a selection in the STEP page covered. `entries` is what the chip
+    // sent: [{version, canon, words: [[from,to]], count}] with the words
+    // numbered inside each verse. A reference's words are numbered over its
+    // whole text, so the verses are laid end to end; a reference whose
+    // verses are not all in `entries` (typed by hand, say) gets nothing.
+    // Returns { ref: groups } keyed by the reference string, or null.
+    highlightByRefForSelection(canons, entries) {
+        if (!Array.isArray(entries) || !entries.length) return null;
+        const byCanon = new Map();
+        for (const e of entries) {
+            if (!e || !e.canon || !Array.isArray(e.words) || !e.words.length) continue;
+            if (!byCanon.has(e.canon)) byCanon.set(e.canon, e);
+        }
+        if (!byCanon.size) return null;
+        const out = {};
+        for (const ref of canons || []) {
+            const verses = verseCanonsOfRef(ref);
+            if (!verses.length) continue;
+            let offset = 0;
+            const ranges = [];
+            const versions = new Set();
+            let ok = true;
+            for (const v of verses) {
+                const e = byCanon.get(v);
+                if (!e) { ok = false; break; }
+                const count = parseInt(e.count, 10) || 0;
+                // A verse selected whole is not a granular highlight: the
+                // reference already names it, so no words are recorded for
+                // it. Only a part of a verse is marked, and a selection of
+                // complete verses leaves nothing to write. The verse still
+                // advances the numbering (words are numbered over the whole
+                // reference), so a partly selected later verse keeps its
+                // right numbers.
+                const words = collapseHighlightRanges(e.words || []);
+                const wholeVerse = count > 0 && words.length === 1
+                    && words[0][0] <= 1 && words[0][1] >= count;
+                if (!wholeVerse) {
+                    for (const r of words) {
+                        const from = offset + r[0];
+                        const to = offset + r[1];
+                        if (!(from > 0) || to < from) continue;
+                        ranges.push([from, to]);
+                    }
+                    versions.add(String(e.version || ""));
+                }
+                offset += count;
+            }
+            if (!ok || !ranges.length) continue;
+            // One version per group: the column the words were picked from.
+            const version = versions.size === 1 ? [...versions][0] : "";
+            ranges.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+            const merged = [];
+            for (const r of ranges) {
+                const last = merged[merged.length - 1];
+                if (last && r[0] <= last[1] + 1) last[1] = Math.max(last[1], r[1]);
+                else merged.push([r[0], r[1]]);
+            }
+            out[ref] = mergeHighlightGroups([], version, merged);
+        }
+        return Object.keys(out).length ? out : null;
+    }
+
+    // Every STEP link URL written in a piece of note text, with its offsets:
+    // [{ url, start, end }]. A URL carries no spaces or ")", so the link
+    // syntax bounds it.
+    stepUrlsInText(text) {
+        const out = [];
+        const re = /https?:\/\/[^\s)\]]+/g;
+        let m;
+        while ((m = re.exec(String(text || ""))) !== null) {
+            if (!m[0].includes("reference=")) continue;
+            out.push({ url: m[0], start: m.index, end: m.index + m[0].length });
+        }
+        return out;
+    }
+
+    // Edits that put a highlight on every markdown link in `text` that
+    // `matches(url)` accepts: the link's URL gains the #h fragment and its
+    // display text gains the trailing "*" ("Genesis 1:1*"). Each edit covers
+    // the whole link, `[text](url)`, so a caller can splice `to` in place.
+    // `groupsOf` is the #h groups to use — one array for every link, or a
+    // function called with the link's own URL. Links already saying exactly
+    // that are skipped. Returns [{ start, end, to }] in document order.
+    highlightedLinkEdits(text, matches, groupsOf) {
+        const out = [];
+        const re = /\[([^\[\]]*)\]\(\s*([^)\s]*)\s*\)/g;
+        let m;
+        while ((m = re.exec(String(text || ""))) !== null) {
+            const label = m[1];
+            const url = m[2];
+            if (!matches(url)) continue;
+            const groups = typeof groupsOf === "function" ? groupsOf(url) : groupsOf;
+            // Null/undefined means "leave this link alone". An empty array is a
+            // real answer too: the link's highlight is to be taken off, so its
+            // fragment and its "*" both go.
+            if (!Array.isArray(groups)) continue;
+            const to = `[${withHighlightStar(label, groups.length > 0)}](${withHighlightSpec(url, groups)})`;
+            if (to === m[0]) continue;
+            out.push({ start: m.index, end: m.index + m[0].length, to });
+        }
+        return out;
+    }
+
+    // Write a granular highlight onto the STEP link a hover box was opened
+    // for: the note holding the link gets the link's URL (the passage link
+    // with this reference) rewritten with the new #h fragment. Returns true
+    // when something was written.
+    async applyHighlightToLink(linkEl, groups, urlHint, notePathHint) {
+        const fail = (why) => {
+            this._lastHighlightFail = why;
+            try { console.warn("STEP highlight: not applied — " + why); } catch (e) {}
+            return false;
+        };
+        if (!linkEl) return fail("no link element");
+        // A link in Live Preview is a span with no href — the reference is
+        // only in the line's text — so the box hands over the URL it was
+        // showing for it and that answers when the element cannot.
+        const href = (linkEl.getAttribute && (linkEl.getAttribute("href") || linkEl.getAttribute("data-href")))
+            || linkEl.href || urlHint || "";
+        const urlRef = this.url_urlRef(href);
+        if (!urlRef) return fail("unreadable link URL: " + String(href).slice(0, 120));
+        let view = null;
+        try {
+            this.app.workspace.iterateAllLeaves((leaf) => {
+                if (view) return;
+                const v = leaf && leaf.view;
+                if (v && v.containerEl && v.containerEl.contains(linkEl)) view = v;
+            });
+        } catch (e) { view = null; }
+        // The note the link belongs to. A link inside an open view answers
+        // with that view's file. A link rendered outside every view — the bar
+        // popover draws a note's markdown into a plain div of its own — has no
+        // view to find, so the note's path is stamped on the container that
+        // rendered it (data-step-note-path) when it is built.
+        let notePath = (view && view.file && view.file.path) || "";
+        let byPath = null;
+        if (!notePath && linkEl.closest) {
+            const holder = linkEl.closest("[data-step-note-path]");
+            if (holder) notePath = holder.getAttribute("data-step-note-path") || "";
+        }
+        // The note the box recorded when it opened for the link: needed when
+        // the link element has since been re-rendered away and no longer sits
+        // in the view it came from.
+        if (!notePath && notePathHint) notePath = String(notePathHint);
+        if (notePath) {
+            // An editor with that note open (source or live preview) is the
+            // place to write: it updates what is on screen and saves itself.
+            const isEditable = (v) => v && v.file && v.file.path === notePath
+                && v.editor && typeof v.editor.getValue === "function"
+                && typeof v.editor.replaceRange === "function"
+                && typeof v.editor.offsetToPos === "function"
+                && (!v.getMode || v.getMode() === "source");
+            if (isEditable(view)) byPath = view;
+            else {
+                try {
+                    this.app.workspace.iterateAllLeaves((leaf) => {
+                        if (byPath) return;
+                        const v = leaf && leaf.view;
+                        if (isEditable(v)) byPath = v;
+                    });
+                } catch (e) { byPath = null; }
+            }
+        }
+        let file = (view && view.file) || null;
+        if (!file && notePath) {
+            try {
+                file = this.app.vault.getAbstractFileByPath(notePath)
+                    || (this.app.metadataCache && this.app.metadataCache.getFirstLinkpathDest
+                        ? this.app.metadataCache.getFirstLinkpathDest(notePath, "") : null);
+            } catch (e) { file = null; }
+        }
+        if (!file && !byPath) return fail("no note found for the link (no view, no data-step-note-path)");
+        const sameRef = (u) => {
+            try { return this.url_urlRef(u) === urlRef; } catch (e) { return false; }
+        };
+        // A link whose reference the helper reads the same way, or which is
+        // the very URL the box was opened for.
+        const bare = (s) => String(s == null ? "" : s).trim().replace(/&amp;/g, "&");
+        const target = bare(stripHighlightFragment(href));
+        const matches = (u) => sameRef(u) || (!!target && bare(stripHighlightFragment(u)) === target);
+        // The rendered link keeps pointing at the old URL until its view
+        // re-renders; a second hover before that would read the unmarked URL
+        // and show the passage unmarked again.
+        const touchLink = () => {
+            try {
+                const spec = withHighlightSpec(href, groups);
+                if (linkEl.getAttribute && linkEl.getAttribute("href") && !href.startsWith("data:")) {
+                    linkEl.setAttribute("href", spec);
+                }
+                if (linkEl.getAttribute && linkEl.getAttribute("data-href")) {
+                    linkEl.setAttribute("data-href", spec);
+                }
+                // Its visible words say so too: "Genesis 1:1*" — or not, once
+                // the last highlight has been taken off it.
+                if (linkEl.textContent) {
+                    const starred = withHighlightStar(linkEl.textContent, groups.length > 0);
+                    if (starred !== linkEl.textContent) linkEl.textContent = starred;
+                }
+            } catch (e) { /* element gone */ }
+        };
+        const ed = byPath ? byPath.editor : null;
+        const edited = (text) => this.highlightedLinkEdits(text, matches, groups);
+        // An open editor (source or live preview): replace in the document
+        // itself, from the end so earlier offsets stay valid.
+        if (ed && typeof ed.getValue === "function" && typeof ed.replaceRange === "function"
+            && typeof ed.offsetToPos === "function") {
+            const edits = edited(ed.getValue());
+            if (edits.length) {
+                for (const e of edits.reverse()) {
+                    try { ed.replaceRange(e.to, ed.offsetToPos(e.start), ed.offsetToPos(e.end)); }
+                    catch (err) { /* one link failing leaves the rest */ }
+                }
+                touchLink();
+                return true;
+            }
+            // The editor has no such link (a stale view, say): the file is the
+            // last word, so fall through to it rather than give up.
+            if (!file) return fail("no link to that reference in the editor's text");
+        }
+        // Reading view, or a note rendered outside any view: the note file
+        // itself is what holds the link.
+        try {
+            const text = await this.app.vault.read(file);
+            const edits = edited(text);
+            if (!edits.length) return fail("no link to that reference in " + (file && file.path));
+            let next = text;
+            for (const e of edits.reverse()) next = next.slice(0, e.start) + e.to + next.slice(e.end);
+            await this.app.vault.modify(file, next);
+            touchLink();
+            return true;
+        } catch (e) { return fail("write failed: " + (e && e.message ? e.message : e)); }
     }
 
     // Every reference a typed field names, in the order it names them. A
@@ -4730,6 +5413,9 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
             // A pasted markdown link is read by its text, not its target.
             .replace(/\]\([^)]*\)/g, "]")
             .replace(/[\[\]()]/g, " ")
+            // A highlighted link's reference says so with a trailing "*"
+            // ("Genesis 1:1*"): that is display, not part of the reference.
+            .replace(/\*/g, " ")
             .replace(/\s+/g, " ")
             .trim();
         if (!text) return { refs: [], unreadable: "" };
@@ -4771,6 +5457,31 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
     refLinksForField(value) {
         const links = this.refLinksArrayForField(value);
         return links ? links.join(" ") : null;
+    }
+
+    // A reference field rebuilt from what was typed keeps the #h fragment a
+    // link for the same reference already carried: rewriting the field must
+    // not wipe the words picked out on the passage. Accepts one link, a
+    // string of links or an array of them; links for a reference that had no
+    // highlight (or is new) are left exactly as written.
+    keepHighlightOnLinks(next, prevLinks) {
+        const prev = new Map();
+        for (const md of prevLinks || []) {
+            for (const r of refsInLine(md)) {
+                if (!r.hl) continue;
+                const key = stripHighlightFragment(r.url);
+                if (key && !prev.has(key)) prev.set(key, r.url);
+            }
+        }
+        if (!prev.size) return next;
+        const one = (md) => String(md == null ? "" : md).replace(
+            /\[([^\]]+)\]\(([^)]*reference=[^)]*)\)/g,
+            (whole, text, url) => {
+                const keep = prev.get(stripHighlightFragment(url.trim()));
+                return keep ? `[${withHighlightStar(text, true)}](${keep})` : whole;
+            }
+        );
+        return Array.isArray(next) ? next.map(one) : one(next);
     }
 
     // "Untitled.md", "Untitled 1.md", … the same naming Obsidian uses when a
@@ -4882,7 +5593,16 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
             return null;
         }
         const primary = list[0] || "";
-        const links = list.map(r => this.refMarkdown(r));
+        // A highlight (#h) rides on the link of the reference it was picked
+        // from: highlightByRef maps each reference to its own groups, and the
+        // older single highlightGroups applies to highlightRef (or to every
+        // link when no reference is named).
+        const groupsFor = (r) => {
+            if (opts.highlightByRef && opts.highlightByRef[r]) return opts.highlightByRef[r];
+            if (opts.highlightGroups && (!opts.highlightRef || opts.highlightRef === r)) return opts.highlightGroups;
+            return null;
+        };
+        const links = list.map(r => this.refMarkdown(r, groupsFor(r)));
         const firstLine = links.join(" ");
         // A list section is a level-1 heading: its reference(s), then its
         // title, then "| source". An unanchored section still needs a heading
@@ -5207,7 +5927,9 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
             ? section.source
             : folderSourceOf(text, noteFolder);
         // The links the heading carries, as markdown, ready to be rebuilt.
-        const headingLinks = section && section.refs && section.refs.length
+        // Written to again when a highlight is put on (or taken off) the
+        // passage from the passage panel, so `let`.
+        let headingLinks = section && section.refs && section.refs.length
             ? section.refs.map(r => `([${r.refText}](${r.refRaw}))`)
             : (canons || []).map(c => this.refMarkdown(c));
 
@@ -5373,7 +6095,9 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
         const verseScroll = doc.createElement("div");
         verseScroll.style.cssText = "flex:1 1 auto;min-height:0;overflow:auto;";
         const verseBox = doc.createElement("div");
-        verseBox.style.cssText = "font-size:13px;line-height:1.55;";
+        // user-select: text — Obsidian turns selection off on body, and this
+        // text is selected to be highlighted (the button below it).
+        verseBox.style.cssText = "font-size:13px;line-height:1.55;user-select:text;-webkit-user-select:text;";
         verseBox.textContent = "Loading passage\u2026";
 
         // Collapse the passage to its reference alone, leaving the editor more
@@ -5405,6 +6129,171 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
         verseScroll.appendChild(verseBox);
         head.appendChild(verseScroll);
         applyCollapsed();
+
+        // ---- highlighting the passage ------------------------------------
+        // Selecting words in the passage text records them on the passage's
+        // link straight away (the #h fragment) — the same behaviour as the
+        // link popout, with no button to click. Overlapping marks coalesce,
+        // and clicking a marked block takes those words off the link again.
+        // This is the reader's own choice, separate from the list's or
+        // folder's "Granular selection" setting, which only governs what
+        // selecting text in STEP records.
+        let passageSelHandler = null;
+        let passageApplyTimer = null;
+        let passageBusy = false;
+        let passageJustApplied = false;
+
+        const liveEditor = () => { try { return (leaf.view && leaf.view.editor) || null; } catch (e) { return null; } };
+        // The passage URL a canon is written as, without its #h fragment.
+        const passageTarget = (canon) => stripHighlightFragment(this.urlRef_url(canon) || "");
+        // The highlight the note's passage link carries now.
+        const specForCanon = (canon) => {
+            const target = passageTarget(canon);
+            if (!target) return null;
+            const urls = [];
+            if (isFolderNote) {
+                const ed = liveEditor();
+                const t = ed && typeof ed.getValue === "function" ? ed.getValue() : draftBody;
+                for (const r of folderMainRefs(t, liveFolder())) urls.push(r.url);
+            } else {
+                for (const md of headingLinks) for (const r of refsInLine(md)) urls.push(r.url);
+            }
+            for (const u of urls) {
+                if (stripHighlightFragment(u) !== target) continue;
+                const spec = parseHighlightSpec(u);
+                if (spec) return spec;
+            }
+            return null;
+        };
+        const passageVersion = () => (this.settings.localVersions || [])[0] || "";
+        // The heading names the passage's references; one carrying a
+        // highlight says so with a trailing "*", the same mark its link has.
+        const refreshHeading = () => {
+            try {
+                const text = (canons || []).map(c => {
+                    const spec = specForCanon(c);
+                    return withHighlightStar(this.canonToDisplayRef(c), !!(spec && spec.length));
+                }).join(", ");
+                heading.textContent = text || String(startTitle || "").trim();
+            } catch (e) { /* heading stays as it was */ }
+        };
+        // Put `groups` — the whole #h spec, possibly empty — on the passage's
+        // link: its fragment and its "*" both follow. `groupsOf` is the groups
+        // to use, or a function given each link's own URL (to merge into what
+        // that link already carries).
+        const writePassageGroups = (canon, groupsOf) => {
+            const target = passageTarget(canon);
+            if (!target) return false;
+            const groupsFor = (u) => (typeof groupsOf === "function" ? groupsOf(u) : groupsOf);
+            if (isFolderNote) {
+                // The link lives in the note text: rewrite it in the editor.
+                const ed = liveEditor();
+                if (!ed || typeof ed.getValue !== "function" || typeof ed.replaceRange !== "function"
+                    || typeof ed.offsetToPos !== "function") return false;
+                const edits = this.highlightedLinkEdits(
+                    ed.getValue(),
+                    (u) => stripHighlightFragment(String(u).trim()) === target,
+                    (u) => groupsFor(u)
+                );
+                if (!edits.length) return false;
+                for (const e of edits.reverse()) {
+                    try {
+                        ed.replaceRange(e.to, ed.offsetToPos(e.start), ed.offsetToPos(e.end));
+                    } catch (err) { /* leave it */ }
+                }
+                return true;
+            }
+            // A list section: its heading links, which the save rebuilds from.
+            let changed = false;
+            headingLinks = headingLinks.map(md => {
+                const rs = refsInLine(md);
+                if (!rs.length) return md;
+                const r = rs[0];
+                if (stripHighlightFragment(r.url) !== target) return md;
+                const groups = groupsFor(r.url) || [];
+                const next = withHighlightSpec(r.url, groups);
+                const label = withHighlightStar(r.text, groups.length > 0);
+                if (next === r.url && label === r.text) return md;
+                changed = true;
+                return `([${label}](${next}))`;
+            });
+            return changed;
+        };
+        // Put the words selected on the passage's link, keeping any highlight
+        // this version already has elsewhere in it.
+        const writePassageHighlight = (canon, version, ranges) => {
+            return writePassageGroups(canon, (u) => mergeHighlightGroups(
+                parseHighlightSpec(u) || [], version, ranges));
+        };
+        const passageCanon = () => (canons || [])[0];
+        const clearPassageSelection = () => {
+            try {
+                const win = doc.defaultView || window;
+                const sel = win.getSelection && win.getSelection();
+                if (sel && sel.removeAllRanges) sel.removeAllRanges();
+            } catch (e) { /* no selection left */ }
+        };
+        // Re-fill the passage from the link as it now reads, so the marked
+        // words are the highlight itself rather than the selection's wash.
+        const afterPassageChange = async () => {
+            clearPassageSelection();
+            // A click follows the mouseup that made a selection; it must not
+            // be read as a click on the marked block just made.
+            passageJustApplied = true;
+            setTimeout(() => { passageJustApplied = false; }, 600);
+            try { await fillPassage(); } catch (e) { /* text stays as it was */ }
+        };
+        // The words chosen in the passage are recorded once the selection
+        // settles.
+        const applyPassageSelection = async () => {
+            if (finished || passageBusy) return;
+            const ranges = highlightSelectionRanges(verseBox);
+            if (!ranges) return;
+            const canon = passageCanon();
+            if (!canon) return;
+            passageBusy = true;
+            try {
+                if (!writePassageHighlight(canon, passageVersion(), ranges)) return;
+                await afterPassageChange();
+            } finally { passageBusy = false; }
+        };
+        passageSelHandler = () => {
+            if (finished) return;
+            if (passageApplyTimer) { clearTimeout(passageApplyTimer); passageApplyTimer = null; }
+            if (highlightSelectionRanges(verseBox)) {
+                passageApplyTimer = setTimeout(() => { passageApplyTimer = null; applyPassageSelection(); }, 350);
+            }
+        };
+        doc.addEventListener("selectionchange", passageSelHandler);
+        // Releasing the mouse in the passage ends the selection: record it now
+        // rather than after the debounce.
+        verseBox.addEventListener("mouseup", () => setTimeout(() => {
+            if (finished || passageBusy) return;
+            if (passageApplyTimer) { clearTimeout(passageApplyTimer); passageApplyTimer = null; }
+            applyPassageSelection();
+        }, 0));
+        // A click on a marked block takes those words off the link again.
+        verseBox.addEventListener("mousedown", () => { passageJustApplied = false; });
+        verseBox.addEventListener("click", async (ev) => {
+            const span = ev.target && ev.target.closest ? ev.target.closest(".step-hl-word") : null;
+            if (!span || !verseBox.contains(span)) return;
+            ev.preventDefault();
+            ev.stopPropagation();
+            if (passageJustApplied) { passageJustApplied = false; return; }
+            if (passageBusy || finished) return;
+            const a = parseInt(span.getAttribute("data-hl-a"), 10);
+            const b = parseInt(span.getAttribute("data-hl-b"), 10);
+            if (!(a > 0) || !(b >= a)) return;
+            const canon = passageCanon();
+            if (!canon) return;
+            passageBusy = true;
+            try {
+                const ok = writePassageGroups(canon, (u) => removeHighlightWords(
+                    parseHighlightSpec(u) || [], a, b));
+                if (!ok) return;
+                await afterPassageChange();
+            } finally { passageBusy = false; }
+        });
 
         // ---- the top bar: title, source, actions --------------------------
         // The bar sits above the passage, in the note's own solid colour, and
@@ -5516,7 +6405,13 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
                     // while the writer is mid-word, and put the real value back
                     // on blur.
                     if (md == null || md === "") return;
-                    rewrite((cur) => setReferenceAtPlacement(cur, liveFolder().refPlacement, md));
+                    rewrite((cur) => {
+                        // A highlight on the passage link is kept as long as
+                        // the reference it was on is still there.
+                        const prev = folderMainRefs(cur, liveFolder()).map(r => `([${r.text}](${r.url}))`);
+                        const withHl = this.keepHighlightOnLinks(md, prev);
+                        return setReferenceAtPlacement(cur, liveFolder().refPlacement, withHl);
+                    });
                 });
                 refInput.addEventListener("blur", () => { if (refreshFields) refreshFields(); });
                 attachInputLinkSuggest(refInput, this.app, path);
@@ -5910,6 +6805,8 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
         };
 
         const tidyChrome = () => {
+            try { if (passageSelHandler) { doc.removeEventListener("selectionchange", passageSelHandler); passageSelHandler = null; } } catch (e) {}
+            try { if (passageApplyTimer) { clearTimeout(passageApplyTimer); passageApplyTimer = null; } } catch (e) {}
             try { chrome.remove(); } catch (e) {}
             // A docked tab keeps its container, so the bar and the passage are
             // taken out of it by hand: otherwise a saved note would leave them
@@ -5952,7 +6849,9 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
                         // text that is not a reference leaves the heading as it
                         // was, so a half-typed word cannot wipe it.
                         const typedLinks = this.refLinksArrayForField(refInput.value);
-                        if (typedLinks) saveLinks = typedLinks;
+                        if (typedLinks) {
+                            saveLinks = this.keepHighlightOnLinks(typedLinks, headingLinks);
+                        }
                     }
                     // A heading carries the title and source, so it is rebuilt
                     // from the fields on every save. A folder-category note
@@ -6177,6 +7076,7 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
 
         // Fill the passage in behind the editor, which is usable immediately.
         const fillPassage = async () => {
+            refreshHeading();
             if (!showPassage) return;
             // A section with no verse has no passage to show.
             if (!(canons || []).length) {
@@ -6184,7 +7084,7 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
                 return;
             }
             try {
-                const html = await this.versePreviewHtml(canons, 60);
+                const html = await this.versePreviewHtml(canons, 60, specForCanon((canons || [])[0]));
                 if (verseBox.isConnected) verseBox.innerHTML = html;
             } catch (e) {
                 if (verseBox.isConnected) verseBox.textContent = "";
@@ -6220,8 +7120,10 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
     }
 
     // Verse text for the passage header, read from the local STEP server the
-    // same way the hover box reads it.
-    async versePreviewHtml(canons, limit = 60) {
+    // same way the hover box reads it. An existing #h... highlight (groups)
+    // marks words in the version the text is read in; other versions mark
+    // the verse whole.
+    async versePreviewHtml(canons, limit = 60, groups = null) {
         const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;")
             .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
@@ -6240,6 +7142,9 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
         const out = [];
         const seen = new Set();
         const shown = refs.slice(0, limit);
+        const version = (this.settings.localVersions || [])[0] || "";
+        // Words are numbered over the reference, verse after verse.
+        let wordCursor = 1;
         for (const vRef of shown) {
             try {
                 const res = await requestUrl({ url: this.urlRef_url(vRef) });
@@ -6252,11 +7157,13 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
                     .replace(/\(\s+/g, "(")
                     .replace(/\s*,\s*$/, "")
                     .trim();
+                const marked = highlightMarkup(t, wordCursor, groups, version, esc);
+                wordCursor += marked.count;
                 if (!t || seen.has(t)) continue;
                 seen.add(t);
                 const bits = vRef.split(".");
                 const label = bits.length >= 3 ? `${bits[1]}:${bits[2]}` : (bits[1] || vRef);
-                out.push(`<p style="margin:0 0 4px 0"><strong>${esc(label)}</strong> ${esc(t)}</p>`);
+                out.push(`<p style="margin:0 0 4px 0"><strong>${esc(label)}</strong> ${marked.html}</p>`);
             } catch (e) { /* one verse failing shouldn't empty the header */ }
         }
         if (refs.length > shown.length) {
@@ -6747,7 +7654,7 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
                 const map = {}; // canonicalVerse -> Set of note basenames
                 const bookRefs = {}; // bookName -> Set of note basenames (whole-book references)
                 const files = this.app.vault.getMarkdownFiles();
-                const linkRegex = /\[([^\]]+)\]\(([^)]*reference=([^)&]+)[^)]*)/g;
+                const linkRegex = /\[([^\]]+)\]\(([^)]*reference=([^)&\#]+)[^)]*)/g;
                 // Plain markdown links as well as the "([...])"-wrapped form STEP
                 // writes: notes in a folder category are hand-written, so they
                 // may use either.
@@ -6873,7 +7780,7 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
                             const rr = resolveNoteRef(item.raw);
                             if (!rr || seenMain.has(rr.key)) continue;
                             seenMain.add(rr.key);
-                            mainRefs.push({ rr, linkText: item.text });
+                            mainRefs.push({ rr, linkText: item.text, hl: item.hl || null });
                         }
                         // The note's own passage can be several references: each
                         // draws a bar of its own, and every bar of the note
@@ -6882,7 +7789,7 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
                         // Read once: every bar of the note shows the same text.
                         const noteBody = folderNoteBodyForEdit(text, fileSettings);
                         const mainIdOf = new Map();
-                        mainRefs.forEach(({ rr, linkText }, i) => {
+                        mainRefs.forEach(({ rr, linkText, hl }, i) => {
                             // One id per reference, so each main reference draws
                             // its own bar and is titled with its own passage.
                             const id = "N:" + file.path + ":main:" + rr.key + (i ? ":" + i : "");
@@ -6916,6 +7823,7 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
                                 parentCanon: rr.key,
                                 folder: fileSettings.folder,
                                 noteSegment: true,
+                                hl: hl || null,
                             };
                         });
 
@@ -6933,7 +7841,7 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
                             !showScoped && refList.some(mainKey => canonContains(mainKey, key));
                         const seenCross = new Set();
                         // Every other reference is a crosslink.
-                        for (const [, linkText, , refRaw] of text.matchAll(linkRegex)) {
+                        for (const [, linkText, targetFull, refRaw] of text.matchAll(linkRegex)) {
                             const rr = resolveNoteRef(refRaw);
                             if (!rr || seenMain.has(rr.key) || seenCross.has(rr.key)) continue;
                             if (scopedInside(rr.key)) continue;
@@ -6952,6 +7860,7 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
                                 source: noteSource,
                                 refText: labelOfRef(linkText),
                                 refRaw: rr.raw,
+                                hl: parseHighlightSpec((() => { try { return decodeURIComponent(targetFull || ""); } catch (e) { return targetFull || ""; } })()) || null,
                                 searchRef: rr.raw,
                                 crossRef: rr.key,
                                 // The note's own passage, so its title bar names
@@ -7036,8 +7945,10 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
                         }
                     };
                     const refPart = (target) => {
-                        const m = target.split("reference=")[1];
-                        return m ? m.split("&")[0].trim() : null;
+                        const m = String(target || "").split("reference=")[1];
+                        if (!m) return null;
+                        const v = m.split("&")[0].trim();
+                        return v ? stripHighlightFragment(v) : null;
                     };
                     for (let fi = 0; fi < typeFiles.length; fi++) {
                         const f = typeFiles[fi];
@@ -7122,6 +8033,7 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
                                     // section text, so stepping must not treat
                                     // them as three separate notes.
                                     sectionId: id,
+                                    hl: parseHighlightSpec(r.refRaw) || null,
                                 };
                             });
                             entryIdOf[e.index] = id;
@@ -7181,7 +8093,7 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
                             const ownCanon = parentId && typedData.contentOf[parentId] ? typedData.contentOf[parentId].ownCanon : null;
                             const dropFirstMention = !!(ownCanon && canonRange(c.refRaw) === ownCanon);
                             const parentGroup = (parentId && typedData.contentOf[parentId] && typedData.contentOf[parentId].group) || ("G:X:" + id);
-                            typedData.contentOf[id] = { label: base, group: parentGroup, refText: c.target.refText, refRaw: c.target.refRaw, searchRef: searchRef, crossRef: canonRange(c.refRaw) || rp || "", title: c.target.title || "", type: base, source: c.target.source || "", text: parentText, colour: colour, wholeFile: true, parentId: parentId, dropFirstMention: dropFirstMention, path: f.path, parentCanon: ownCanon || "", parentTitle: (parentId && typedData.contentOf[parentId] ? typedData.contentOf[parentId].title : "") || "" };
+                            typedData.contentOf[id] = { label: base, group: parentGroup, refText: c.target.refText, refRaw: c.target.refRaw, hl: parseHighlightSpec(c.refRaw) || null, searchRef: searchRef, crossRef: canonRange(c.refRaw) || rp || "", title: c.target.title || "", type: base, source: c.target.source || "", text: parentText, colour: colour, wholeFile: true, parentId: parentId, dropFirstMention: dropFirstMention, path: f.path, parentCanon: ownCanon || "", parentTitle: (parentId && typedData.contentOf[parentId] ? typedData.contentOf[parentId].title : "") || "" };
                         });
                     }
                     if (coloursDirty) this.saveSettings();
@@ -7253,7 +8165,12 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
                 `window.__stepBarColour = ${JSON.stringify(FALLBACK_BAR_COLOUR)};` +
                 `window.__stepPinnedRight = ${this.settings.movePinnedBarsRight === true};` +
                 `window.__stepPinnedIds = ${JSON.stringify(Array.from(this._barReadIds || []))};` +
-                `window.__stepLastNoteColour = ${JSON.stringify(this.lastNoteColour())};`);
+                `window.__stepLastNoteColour = ${JSON.stringify(this.lastNoteColour())};` +
+                // The versions the page names, left to right: the URL lists
+                // them in column order, and the page's panels follow the
+                // columns in document order. A link's #h fragment names its
+                // own version, so a column is matched to it from here.
+                `window.__stepVersionList = ${JSON.stringify((() => { try { return versionsOfUrl(webviewEl.getURL ? webviewEl.getURL() : ""); } catch (e) { return []; } })())};`);
 
             // 4b. Hand the page its DOM layer. StepInterfaceDOM is authored as
             // a real class at the bottom of this file and shipped across the
@@ -7347,6 +8264,9 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
         if (!this.settings.listShowPassage || typeof this.settings.listShowPassage !== "object") {
             this.settings.listShowPassage = {};
         }
+        if (!this.settings.listGranularSelection || typeof this.settings.listGranularSelection !== "object") {
+            this.settings.listGranularSelection = {};
+        }
         if (!this.settings.listScopedCrosslinks || typeof this.settings.listScopedCrosslinks !== "object") {
             this.settings.listScopedCrosslinks = {};
         }
@@ -7415,7 +8335,7 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
         if (target) {
             root.querySelectorAll("a").forEach((a) => {
                 const h = a.getAttribute("href") || a.getAttribute("data-href") || "";
-                const m = h.match(/reference=([^&]+)/);
+                const m = h.match(/reference=([^&#]+)/);
                 if (!m) return;
                 let v = m[1];
                 try { v = decodeURIComponent(v); } catch (e) {}
@@ -8574,6 +9494,9 @@ class StepInterfaceDOM {
             // left it behind, so clear it rather than leave a dead button.
             const staleChip = document.getElementById("step-linker-addnote");
             if (staleChip) staleChip.remove();
+            // …and draw this build's chip in its place. Every mount rebuilds
+            // it, so the handlers it carries are always this build's.
+            this.mountAddChip();
             window.__stepLastInjectError = null;
             return res;
         } catch (e) {
@@ -8612,7 +9535,7 @@ class StepInterfaceDOM {
     // the plugin's Add note tab with those verses filled in. STEP's own toolbar
     // is collapsed by the plugin, so this sits on its own in the top right.
     mountAddChip() {
-        const CHIP_VERSION = "2";
+        const CHIP_VERSION = "3";
         let chip = document.getElementById("step-linker-addnote");
         // A chip left behind by an older build speaks an older message that an
         // older listener answers by opening an older dialog. The stamp makes
@@ -8637,6 +9560,11 @@ class StepInterfaceDOM {
                 e.stopPropagation();
                 const r = this.selectedRefs();
                 if (r.length) window.__stepAddNoteRefs = r;
+                try {
+                    const hl = this.selectionHighlight();
+                    if (hl && hl.length) window.__stepAddNoteHl = hl;
+                } catch (err) { /* no words: no highlight */ }
+                if (r.length) window.__stepAddNoteAt = Date.now();
             });
             chip.addEventListener("click", (e) => {
                 e.stopPropagation();
@@ -8644,21 +9572,35 @@ class StepInterfaceDOM {
                 const refs = (window.__stepAddNoteRefs && window.__stepAddNoteRefs.length)
                     ? window.__stepAddNoteRefs
                     : this.selectedRefs();
+                const hl = window.__stepAddNoteHl || null;
                 window.__stepAddNoteRefs = null;
-                console.log("__STEPBLADDNOTE2__" + JSON.stringify({ refs: refs || [] }));
+                window.__stepAddNoteHl = null;
+                console.log("__STEPBLADDNOTE2__" + JSON.stringify({ refs: refs || [], hl: hl || [] }));
             });
             document.body.appendChild(chip);
         }
         this.placeAddChip(chip);
         // Keep the last selection that had verses in it, so a press that has
         // already cleared the selection still has something to work with.
-        if (!window.__stepSelHook) {
-            window.__stepSelHook = true;
-            document.addEventListener("selectionchange", () => {
-                const r = window.__stepDOM ? window.__stepDOM.selectedRefs() : [];
-                if (r && r.length) window.__stepAddNoteRefs = r;
-            });
+        // One listener, this build's: a stale one left by an earlier build
+        // is removed rather than kept alongside it (its body would not know
+        // about the words the selection covers).
+        if (typeof window.__stepSelHookFn === "function") {
+            try { document.removeEventListener("selectionchange", window.__stepSelHookFn); } catch (e) { /* gone */ }
         }
+        window.__stepSelHookFn = () => {
+            const r = window.__stepDOM ? window.__stepDOM.selectedRefs() : [];
+            if (r && r.length) {
+                window.__stepAddNoteRefs = r;
+                window.__stepAddNoteAt = Date.now();
+                try {
+                    const hl = window.__stepDOM.selectionHighlight();
+                    window.__stepAddNoteHl = (hl && hl.length) ? hl : null;
+                } catch (e) { /* words are only needed when there are some */ }
+            }
+        };
+        document.addEventListener("selectionchange", window.__stepSelHookFn);
+        window.__stepSelHook = true;
     }
 
     // The chip sits immediately right of STEP's own search controls rather
@@ -8741,6 +9683,79 @@ class StepInterfaceDOM {
             });
         } catch (e) {}
         return refs;
+    }
+
+    // The words the selection covers, verse by verse, as the "granular"
+    // highlight is written: one entry per selected verse with the ranges of
+    // its own words (numbered from 1 within that verse, a partly selected
+    // word counting whole) and the verse's word count, which is what the
+    // numbering needs to be joined up across a reference. The host turns
+    // these into the #h fragment. Null when no word is covered.
+    selectionHighlight() {
+        try {
+            const sel = window.getSelection();
+            if (!sel || !sel.rangeCount || sel.isCollapsed) return null;
+            const selRanges = [];
+            for (let i = 0; i < sel.rangeCount; i++) {
+                try { selRanges.push(sel.getRangeAt(i)); } catch (e) { /* skip */ }
+            }
+            if (!selRanges.length) return null;
+            const covers = (node, start, end) => {
+                const wr = document.createRange();
+                wr.setStart(node, start);
+                wr.setEnd(node, end);
+                for (const s of selRanges) {
+                    try {
+                        if (wr.compareBoundaryPoints(Range.START_TO_END, s) > 0
+                            && wr.compareBoundaryPoints(Range.END_TO_START, s) < 0) return true;
+                    } catch (e) { /* other document */ }
+                }
+                return false;
+            };
+            const out = [];
+            const seen = new Set();
+            (window.__stepVerses || []).forEach(v => {
+                if (!v || !v.verse || !v.canon || seen.has(v.canon)) return;
+                let hit = false;
+                for (const s of selRanges) {
+                    try { if (s.intersectsNode(v.verse)) { hit = true; break; } } catch (e) { /* skip */ }
+                }
+                if (!hit) return;
+                seen.add(v.canon);
+                const words = this._verseWords(v.verse);
+                const ranges = [];
+                words.forEach((w, i) => {
+                    if (!covers(w.node, w.start, w.end)) return;
+                    const n = i + 1;
+                    const last = ranges[ranges.length - 1];
+                    if (last && n === last[1] + 1) last[1] = n;
+                    else ranges.push([n, n]);
+                });
+                if (!ranges.length) return;
+                out.push({ version: v.__ver || "", canon: v.canon, words: ranges, count: words.length });
+            });
+            return out.length ? out : null;
+        } catch (e) { return null; }
+    }
+
+    // What the last selection covered: the live one when there is still one,
+    // else the one the page kept for the chip. Pressing a shortcut can take
+    // the focus out of this page a moment before the host asks, and the
+    // selection goes with it, so the last selection that had verses answers
+    // instead — but only while it is fresh, or a shortcut pressed long after
+    // the selection was abandoned would open on it.
+    rememberedSelection() {
+        const live = this.selectedRefs();
+        if (live && live.length) {
+            let hl = null;
+            try { hl = this.selectionHighlight(); } catch (e) { hl = null; }
+            return { refs: live, hl: hl || null };
+        }
+        const at = Number(window.__stepAddNoteAt || 0);
+        const fresh = at > 0 && (Date.now() - at) < 300000;
+        const refs = Array.isArray(window.__stepAddNoteRefs) ? window.__stepAddNoteRefs.slice() : [];
+        if (!fresh || !refs.length) return { refs: [], hl: null };
+        return { refs, hl: window.__stepAddNoteHl || null };
     }
 
     // One layout pass. Idempotent: bars are duplicate-guarded per note and
@@ -8840,6 +9855,12 @@ class StepInterfaceDOM {
                 // lives in its own injected stylesheet) so the two can be
                 // on screen at once without either clearing the other.
                 ".verse.step-bar-lit {",
+                "  text-decoration: underline !important;",
+                "  text-decoration-color: " + barRgba + " !important;",
+                "  text-decoration-thickness: 2px !important;",
+                "  text-underline-offset: 2px !important;",
+                "}",
+                ".step-bar-lit-word {",
                 "  text-decoration: underline !important;",
                 "  text-decoration-color: " + barRgba + " !important;",
                 "  text-decoration-thickness: 2px !important;",
@@ -9051,6 +10072,9 @@ class StepInterfaceDOM {
         // it — otherwise a list pinned in panel one would be
         // treated as the lane for panel two.
         panel.page = (pageStart === null ? "" : pageStart + "-" + pageEnd) + "#" + pi;
+        // The version this panel shows: the page URL's versions in column
+        // order. A version for which no column exists is simply "".
+        panel.version = ((window.__stepVersionList || [])[pi] || "");
         // Retag this panel's verses with its final page key. The flat
         // list was built before the key existed, so __page was left
         // empty and every page-scoped highlight (bar hover) filtered
@@ -9058,7 +10082,7 @@ class StepInterfaceDOM {
         // earlier version indexed the flat list with panel.start + i
         // into the panel-local array, so only panel 0 (start 0) ever
         // matched and the second column's verses stayed page-less.
-        panel.verses.forEach(v => { v.__page = panel.page; });
+        panel.verses.forEach(v => { v.__page = panel.page; v.__ver = panel.version; });
         const overflowList = [];
         const drawnList = [];
         noteList.forEach(item => {
@@ -9301,6 +10325,61 @@ class StepInterfaceDOM {
         // container's content box for every bar would be one layout read per
         // bar per pass, and the edges can only change when the layout does.
         let edgesNow = null;
+        // The vertical bands of a note's granular highlight (#h) in this
+        // column's version, in the coordinates a bar's top is measured in:
+        // one band per block of marked text, the gap between two blocks left
+        // out. Null when the note marks no words this column's version reads
+        // (no highlight at all, or one naming other versions only) — the bar
+        // then covers the verses as it always did.
+        const highlightBands = (item) => {
+            const td = window.__stepTypedData || {};
+            const content = td.contentOf && td.contentOf[item.nb];
+            const spec = content && Array.isArray(content.hl) && content.hl.length ? content.hl : null;
+            if (!spec) return null;
+            const ranges = this.specRangesForVersion(spec, panel.version || "");
+            if (!ranges || !ranges.length) return null;
+            const rects = [];
+            // Words are numbered over the reference, verse after verse, the
+            // same count _paintLit makes when it underlines them.
+            let cursor = 1;
+            for (let i = item.e.min; i <= item.e.max; i++) {
+                const v = verses[i];
+                if (!v || !v.verse) continue;
+                const words = this._verseWords(v.verse);
+                for (let k = 0; k < words.length; k++) {
+                    const g = cursor + k;
+                    if (!ranges.some(r => g >= r[0] && g <= r[1])) continue;
+                    const w = words[k];
+                    try {
+                        const rg = document.createRange();
+                        rg.setStart(w.node, w.start);
+                        rg.setEnd(w.node, w.end);
+                        const rc = rg.getBoundingClientRect();
+                        if (rc && rc.height > 0) rects.push({ top: rc.top, bottom: rc.bottom });
+                    } catch (e) { /* one word failing drops nothing else */ }
+                }
+                cursor += words.length;
+            }
+            if (!rects.length) return null;
+            rects.sort((a, b) => a.top - b.top);
+            // Words on one line (or on touching lines) are one block; a gap of
+            // a line or more is where the bar splits.
+            const bands = [];
+            rects.forEach((r) => {
+                const h = r.bottom - r.top;
+                const tol = Math.max(2, h * 0.6);
+                const last = bands[bands.length - 1];
+                if (last && r.top <= last.bottom + tol) {
+                    if (r.bottom > last.bottom) last.bottom = r.bottom;
+                } else {
+                    bands.push({ top: r.top, bottom: r.bottom });
+                }
+            });
+            return bands.map((b) => ({
+                top: b.top - contRect.top + cont.scrollTop + BAR_INSET,
+                bottom: b.bottom - contRect.top + cont.scrollTop - BAR_INSET,
+            }));
+        };
         const measureBar = (item) => {
             const b1 = boxOf(verses[item.e.min].verse);
             const b2 = boxOf(verses[item.e.max].verse);
@@ -9318,7 +10397,23 @@ class StepInterfaceDOM {
                 if (pageStart !== null && nb.start < pageStart) top = edge.top + BAR_INSET;
                 if (pageEnd !== null && nb.end > pageEnd) bottom = edge.bottom - BAR_INSET;
             }
-            return { top: top, h: Math.max(BAR_MIN_H, bottom - top) };
+            const whole = { top: top, h: Math.max(BAR_MIN_H, bottom - top) };
+            // A note that marks words (#h) draws only over the marked text,
+            // in as many bars as the marked text is in blocks. Its column is
+            // still chosen from the whole range, so a note's rail stays one.
+            let bands = null;
+            try { bands = highlightBands(item); } catch (e) { bands = null; }
+            if (!bands || !bands.length) return whole;
+            const boxes = bands.map(b => ({ top: b.top, h: Math.max(BAR_MIN_H, b.bottom - b.top) }));
+            if (nb) {
+                const edge = edgesNow || pageEdges();
+                if (pageStart !== null && nb.start < pageStart) boxes[0].top = edge.top + BAR_INSET;
+                if (pageEnd !== null && nb.end > pageEnd) {
+                    const lastB = boxes[boxes.length - 1];
+                    lastB.h = Math.max(BAR_MIN_H, (edge.bottom - BAR_INSET) - lastB.top);
+                }
+            }
+            return { top: whole.top, h: whole.h, boxes: boxes };
         };
 
         // Pinned bars can be lifted out of the left gutter and set down in a
@@ -9518,19 +10613,29 @@ class StepInterfaceDOM {
                 // up crossing after a resize.
                 const paint = paintOf[item.nb] || measureBar(item);
                 const refStr = verses[item.e.min].canon + ".." + verses[item.e.max].canon;
+                // A note that marks words (#h) draws over the marked text
+                // only: one bar per block of marked text, so two highlights
+                // with a gap between them are two bars (see measureBar). An
+                // unhighlighted note draws the one bar over its whole range.
+                const boxes = Array.isArray(paint.boxes) && paint.boxes.length
+                    ? paint.boxes
+                    : [{ top: paint.top, h: paint.h }];
+                const boxSig = boxes.map(b => Math.round(b.top) + ":" + Math.round(b.h)).join("+");
                 const sig = item.nb + "|" + refStr + "|" + slot
-                    + "|t" + Math.round(paint.top) + "|h" + Math.round(paint.h)
+                    + "|b" + boxSig
                     + "|x" + Math.round(panel.x || 0)
                     + "|g" + side
                     + "|" + JSON.stringify(stackOf[item.nb] || null);
-                const existing = cont.querySelector('.step-note-bar[data-note="' + item.nb.replace(/"/g, "") + '"]');
-                if (existing) {
-                    if (existing.dataset.sig === sig) return;
+                const existing = Array.from(cont.querySelectorAll('.step-note-bar[data-note="' + item.nb.replace(/"/g, "") + '"]'));
+                if (existing.length) {
+                    if (existing.length === boxes.length && existing.every(b => b.dataset.sig === sig)) return;
                     // It moved or changed meaning: drop it and draw it again
                     // below, in the place and with the content it has now.
-                    if (existing.__tip) { existing.__tip.remove(); existing.__tip = null; }
-                    if (existing.__parentLit) { existing.__parentLit.removeAttribute("data-parent-lit"); existing.__parentLit = null; }
-                    existing.remove();
+                    existing.forEach((b) => {
+                        if (b.__tip) { b.__tip.remove(); b.__tip = null; }
+                        if (b.__parentLit) { b.__parentLit.removeAttribute("data-parent-lit"); b.__parentLit = null; }
+                        b.remove();
+                    });
                 }
 
                 // Slots sit to the right of the overflow lane,
@@ -9540,6 +10645,7 @@ class StepInterfaceDOM {
                 // Typed bars take their colour from the note-type
                 // settings (or the crosslink colour for X: ids).
                 const tinfo = (window.__stepTypedData || {}).contentOf && window.__stepTypedData.contentOf[item.nb];
+                boxes.forEach((box) => {
                 const bar = document.createElement("div");
                 bar.className = "step-note-bar";
                 bar.dataset.note = item.nb;
@@ -9601,9 +10707,9 @@ class StepInterfaceDOM {
                 // overlap test and the drawn bar must agree, so this does not
                 // re-measure. Aligned to the text's own line boxes rather
                 // than the verse span, which reaches up into the line above.
-                bar.style.top = paint.top + "px";
-                bar.style.height = paint.h + "px";
-                dbg.push("#" + added + " s" + slot + " t" + Math.round(paint.top) + " h" + Math.round(paint.h) + " " + verses[item.e.min].canon + ".." + verses[item.e.max].canon);
+                bar.style.top = box.top + "px";
+                bar.style.height = box.h + "px";
+                dbg.push("#" + added + " s" + slot + " t" + Math.round(box.top) + " h" + Math.round(box.h) + " " + verses[item.e.min].canon + ".." + verses[item.e.max].canon);
 
                 bar.__range = { min: panel.start + item.e.min, max: panel.start + item.e.max };
                 // Which passage panel this bar belongs to. Two
@@ -9621,8 +10727,13 @@ class StepInterfaceDOM {
                         // Widen this crosslink's section bar too.
                         const pid = tinfo.parentId;
                         if (pid) {
-                            const pb = cont.querySelector('.step-note-bar[data-note="' + pid.replace(/"/g, "") + '"]');
-                            if (pb) { pb.setAttribute("data-parent-lit", "1"); bar.__parentLit = pb; }
+                            // Every bar of the section, not just the first:
+                            // a highlighted section can be drawn in pieces.
+                            cont.querySelectorAll('.step-note-bar[data-note="' + pid.replace(/"/g, "") + '"]').forEach((pb) => {
+                                pb.setAttribute("data-parent-lit", "1");
+                                pb.__parentLitBy = item.nb;
+                            });
+                            bar.__parentId = pid;
                         }
                         return;
                     }
@@ -9649,12 +10760,18 @@ class StepInterfaceDOM {
                 });
                 bar.addEventListener("mouseleave", () => {
                     window.__stepSetSelfLit(null);
-                    if (bar.__parentLit) { bar.__parentLit.removeAttribute("data-parent-lit"); bar.__parentLit = null; }
+                    if (bar.__parentId) {
+                        cont.querySelectorAll('.step-note-bar[data-note="' + String(bar.__parentId).replace(/"/g, "") + '"]').forEach((pb) => {
+                            pb.removeAttribute("data-parent-lit");
+                        });
+                        bar.__parentId = null;
+                    }
                     if (bar.__tip) { bar.__tip.remove(); bar.__tip = null; }
                 });
 
                 cont.appendChild(bar);
                 added++;
+                });
         });
 
         // The overflow lane: one thin grey bar for every note
@@ -9900,6 +11017,122 @@ class StepInterfaceDOM {
         return out;
     }
 
+    // The ranges that apply to one version, as highlightSpecForVersion does
+    // on the plugin side: every unversioned group plus any group naming this
+    // version. Null when the spec names other versions only.
+    specRangesForVersion(groups, version) {
+        if (!groups || !groups.length) return null;
+        const want = String(version == null ? "" : version).toLowerCase();
+        let out = [];
+        let matched = false;
+        for (const g of groups) {
+            const gv = String(g.version || "").toLowerCase();
+            if (!gv || gv === want) {
+                matched = true;
+                out = out.concat(g.ranges || []);
+            }
+        }
+        if (!matched) return null;
+        return out.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    }
+
+    // The words of one verse element, in reading order: the text runs outside
+    // the verse number and the plugin's own bar elements, each word being a
+    // run of letters/digits. Together with the other verses of a reference
+    // this is the word numbering a granular highlight (#h) counts in.
+    _verseWords(verseEl) {
+        const out = [];
+        if (!verseEl) return out;
+        const walker = document.createTreeWalker(verseEl, NodeFilter.SHOW_TEXT, null);
+        let node;
+        while ((node = walker.nextNode())) {
+            const parent = node.parentElement;
+            if (parent && parent.closest) {
+                if (parent.closest("a.verseLink, sup, .step-note-bar, .step-note-range, .step-note-overflow, .step-note-tip")) continue;
+            }
+            const text = node.nodeValue || "";
+            const re = /[\p{L}\p{N}]+(?:['\u2019][\p{L}\p{N}]+)*/gu;
+            let m;
+            while ((m = re.exec(text))) {
+                out.push({ node: node, start: m.index, end: m.index + m[0].length });
+            }
+        }
+        return out;
+    }
+
+    // Wrap the words of a verse that fall in the given word ranges (numbered
+    // from `startWord` over the reference) in spans of that class. Returns the
+    // number of words wrapped. Unwrapped by unwrapWords.
+    wrapWords(verseEl, wordRanges, startWord, className, colour) {
+        if (!verseEl || !Array.isArray(wordRanges) || !wordRanges.length) return 0;
+        const words = this._verseWords(verseEl);
+        // Every marked word, in reading order, with its global word number.
+        const marked = [];
+        words.forEach((w, i) => {
+            const g = startWord + i;
+            if (!wordRanges.some(r => g >= r[0] && g <= r[1])) return;
+            marked.push({ node: w.node, start: w.start, end: w.end, g });
+        });
+        if (!marked.length) return 0;
+        const doc = verseEl.ownerDocument || document;
+        // Elements the highlight must never enclose: the verse number, the
+        // verse link, the plugin's own bars.
+        const BLOCKERS = "a.verseLink, sup, .step-note-bar, .step-note-range, .step-note-overflow, .step-note-tip, script, style";
+        // Is there such an element between the end of word `a` and the start
+        // of word `b`? Then the run has to break there.
+        const blocked = (a, b) => {
+            try {
+                const r = doc.createRange();
+                r.setStart(a.node, a.end);
+                r.setEnd(b.node, b.start);
+                const frag = r.cloneContents();
+                return !!(frag.querySelector && frag.querySelector(BLOCKERS));
+            } catch (e) { return true; }
+        };
+        // Runs: consecutive numbered words become ONE run, whatever text nodes
+        // or inline elements they happen to sit in — so a range of words is a
+        // single continuous highlight, not one span per word.
+        const runs = [];
+        marked.forEach(p => {
+            const last = runs[runs.length - 1];
+            if (last && p.g === last.gTo + 1 && !blocked(last.tail, p)) {
+                last.end = p.end; last.endNode = p.node; last.gTo = p.g; last.tail = p;
+            } else {
+                runs.push({ startNode: p.node, start: p.start, endNode: p.node, end: p.end, gTo: p.g, tail: p });
+            }
+        });
+        // Latest run first: extracting a later run splits text nodes to the
+        // right of the earlier ones, which leaves the offsets an earlier run
+        // recorded on its (left-hand) node valid.
+        runs.reverse().forEach(run => {
+            try {
+                const range = doc.createRange();
+                range.setStart(run.startNode, run.start);
+                range.setEnd(run.endNode, run.end);
+                const frag = range.extractContents();
+                const span = doc.createElement("span");
+                span.className = className;
+                if (colour && span.style) span.style.setProperty("text-decoration-color", colour, "important");
+                span.appendChild(frag);
+                range.insertNode(span);
+            } catch (e) { /* leave those words as they were */ }
+        });
+        return marked.length;
+    }
+
+    unwrapWords(className) {
+        document.querySelectorAll("." + className).forEach(el => {
+            const parent = el.parentNode;
+            if (!parent) return;
+            // Move the children out rather than the text: a run that spans
+            // inline elements holds elements too, and replacing the span with
+            // its textContent would flatten them away.
+            while (el.firstChild) parent.insertBefore(el.firstChild, el);
+            parent.removeChild(el);
+            parent.normalize();
+        });
+    }
+
     _paintLit() {
         // Clear from the document, not from the last pass's bookkeeping.
         // A page-scoped clear deliberately leaves the other panel lit,
@@ -9913,6 +11146,7 @@ class StepInterfaceDOM {
                 // The colour is inline (it follows the bar), so it goes too.
                 if (el.style) el.style.removeProperty("text-decoration-color");
             });
+            this.unwrapWords("step-bar-lit-word");
             document.querySelectorAll(".step-note-bar.step-bar-expand").forEach(el => {
                 el.classList.remove("step-bar-expand");
             });
@@ -9979,16 +11213,37 @@ class StepInterfaceDOM {
             // This bar's own colour: the underline must match the bar, not
             // one global setting (a typed note's bar is its type's colour).
             const col = this.litRgba(this.litColourOf(id));
+            // A granular highlight (#h1-3ESV): the words named are
+            // underlined and the rest of the reference is not.
+            const content = id && (window.__stepTypedData || {}).contentOf
+                ? window.__stepTypedData.contentOf[id] : null;
+            const spec = content && Array.isArray(content.hl) && content.hl.length ? content.hl : null;
+            let wordCursor = 1;
             // With a page given, only that panel's verses can light up.
             const lit = (v) => {
                 if (!v || !v.verse || els.indexOf(v.verse) !== -1) return;
                 if (page && v.__page !== page) return;
-                v.verse.classList.add("step-bar-lit");
-                // !important, because the stylesheet's own underline rule (the
-                // fallback for a bar whose colour can't be resolved) is also
-                // !important: a plain inline value loses to it, and every
-                // underline came out in the note-lines colour.
-                if (col && v.verse.style) v.verse.style.setProperty("text-decoration-color", col, "important");
+                // The column's own version decides which words the spec names
+                // it (a version the spec does not name is marked whole).
+                const ranges = spec ? this.specRangesForVersion(spec, v.__ver || "") : null;
+                const count = this._verseWords(v.verse).length;
+                const start = wordCursor;
+                const end = wordCursor + count - 1;
+                wordCursor = end + 1;
+                if (spec && ranges) {
+                    if (ranges.some(r => r[0] <= end && r[1] >= start)) {
+                        this.wrapWords(v.verse, ranges, start, "step-bar-lit-word", col);
+                    }
+                } else {
+                    // No spec at all, or one naming other versions only: the
+                    // verse is underlined whole.
+                    v.verse.classList.add("step-bar-lit");
+                    // !important, because the stylesheet's own underline rule (the
+                    // fallback for a bar whose colour can't be resolved) is also
+                    // !important: a plain inline value loses to it, and every
+                    // underline came out in the note-lines colour.
+                    if (col && v.verse.style) v.verse.style.setProperty("text-decoration-color", col, "important");
+                }
                 els.push(v.verse);
             };
             // The same note can have a bar in each panel; light
@@ -11698,12 +12953,24 @@ class StepInterfaceObsidian {
                     // the link was written in.
                     // A segment with several references names them all, in the
                     // order its heading (or its passage line) writes them.
+                    // A row that becomes the note's title bar (hovered or
+                    // pinned) is titled like the bar's popover: a reference
+                    // whose note marks words is starred, "Numbers 22:7-14*".
+                    const rowHl = Array.isArray(info.hl) && info.hl.length
+                        || /\*\s*$/.test(String(info.refText || ""));
+                    const rowOwn = String(info.ownCanon || info.crossRef || info.searchRef || "");
+                    const rowStar = (label, canon) => {
+                        if (!rowHl || !label) return label;
+                        const c = String(canon || "");
+                        if (rowOwn && c && c !== rowOwn) return label;
+                        return withHighlightStar(label, true);
+                    };
                     const rowList = Array.isArray(info.refList)
-                        ? info.refList.map(showRefSafe).filter(Boolean).join(", ")
+                        ? info.refList.map(r => rowStar(showRefSafe(r), r)).filter(Boolean).join(", ")
                         : "";
                     const rowRef = chip
                         ? [showRefSafe(info.crossRef) || showRefSafe(info.refRaw) || info.refText || "", "(crosslink)"].filter(v => v && String(v).trim()).join(" ")
-                        : rowList || showRefSafe(info.parentCanon) || showRefSafe(info.ownCanon) || showRefSafe(info.crossRef) || showRefSafe(info.refRaw) || info.refText || "";
+                        : rowList || rowStar(showRefSafe(info.parentCanon) || showRefSafe(info.ownCanon) || showRefSafe(info.crossRef) || showRefSafe(info.refRaw), info.ownCanon || info.parentCanon || info.crossRef || info.refRaw) || info.refText || "";
                     const rowTop = [rowRef, chip ? "" : info.title].filter(v => v && String(v).trim()).join(" - ");
                     nameEl.setText(rowTop || info.label || "");
                     nameEl.style.fontWeight = "700";
@@ -11876,12 +13143,18 @@ class StepInterfaceObsidian {
         //     opening a browser tab (which is what a plain external link would
         //     do). The click is stopped here so neither Obsidian's external-link
         //     handler nor its page preview sees it.
-        this._passageLink = (label, canon, webviewEl, colour) => {
+        this._passageLink = (label, canon, webviewEl, colour, hlGroups) => {
             const a = document.createElement("a");
             a.textContent = label;
             a.className = "step-bar-popover-anchor";
             let url = "";
             try { url = this.plugin.urlRef_url(String(canon || "")) || ""; } catch (e) { url = ""; }
+            // A title bar whose reference carries a granular highlight links
+            // to the marked passage, not the bare verses: without the #h
+            // fragment the hover preview washed the whole verse.
+            if (url && Array.isArray(hlGroups) && hlGroups.length) {
+                try { url = withHighlightSpec(url, hlGroups); } catch (e) { /* bare url */ }
+            }
             if (url) a.setAttribute("href", url);
             // Inherit the title's colour (the header is the bar's colour, so
             // white or dark grey is decided there) and read as a link by being
@@ -12021,12 +13294,12 @@ class StepInterfaceObsidian {
                             : (file ? (await app.vault.cachedRead(file)).split("\n") : []);
                     } catch (e) { lines = []; }
                     const wantRaw = String(info.parentCanon || info.ownCanon || info.refRaw || "").trim();
-                    const wantText = String(info.refText || "").replace(/[\[\]]/g, "").trim();
+                    const wantText = stripHighlightStar(String(info.refText || "").replace(/[\[\]]/g, "")).trim();
                     let fallback = -1;
                     if (wantRaw) {
                         for (let i = 0; i < lines.length; i++) {
                             if (!lines[i].includes("reference=")) continue;
-                            const m = lines[i].match(/reference=([^)&\s]+)/);
+                            const m = lines[i].match(/reference=([^)&\s#]+)/);
                             if (!m) continue;
                             let got = m[1];
                             try { got = decodeURIComponent(got); } catch (e) {}
@@ -12176,6 +13449,31 @@ class StepInterfaceObsidian {
                 if (!r) return "";
                 try { return this.plugin.urlRef_displayRef(String(r)) || ""; } catch (e) { return ""; }
             };
+            // A bar whose note carries a granular highlight says so in its
+            // title: the reference it names is shown starred ("Genesis 1:1*"),
+            // the same mark the link's own text has.
+            // The bar's own record answers whether it marks words. Older
+            // records (or a copy that dropped the field) do not, and the
+            // highlight is still recoverable: the reference URL the bar was
+            // built from carries the fragment, and the link's own text its
+            // "*" — so a bar either way is titled with the starred reference.
+            const hlSpec = (() => {
+                if (Array.isArray(info.hl) && info.hl.length) return info.hl;
+                try {
+                    const fromRaw = parseHighlightSpec(String(info.refRaw || ""));
+                    if (fromRaw && fromRaw.length) return fromRaw;
+                } catch (e) { /* as written */ }
+                return /\*\s*$/.test(String(info.refText || "")) ? [{}] : null;
+            })();
+            const ownRefKey = String(info.ownCanon || info.crossRef || info.searchRef || "");
+            const starFor = (label, canon) => {
+                if (!hlSpec) return label;
+                const c = String(canon || "");
+                // Only the reference the highlight belongs to: a note naming
+                // several passages stars that one, not its siblings.
+                if (ownRefKey && c && c !== ownRefKey) return label;
+                return withHighlightStar(label, true);
+            };
             // Two-line title. Top: "Type - Title", bottom:
             // "Reference (Source)". Any part that is absent is not shown, and
             // if the whole top line is empty the reference takes its place so
@@ -12187,7 +13485,7 @@ class StepInterfaceObsidian {
             // of them, one after another, comma delimited. A bar of such a note
             // still sits at its own reference; this line is the note's.
             const refListText = Array.isArray(info.refList)
-                ? info.refList.map(showRef).filter(Boolean).join(", ")
+                ? info.refList.map(r => starFor(showRef(r), r)).filter(Boolean).join(", ")
                 : "";
             // The references the title names, each with the canonical range it
             // links to: the bar's own passage(s). A note whose bar has no
@@ -12196,22 +13494,22 @@ class StepInterfaceObsidian {
             if (Array.isArray(info.refList) && info.refList.length) {
                 for (const r of info.refList) {
                     const t = showRef(r);
-                    if (t) anchorPairs.push([t, String(r)]);
+                    if (t) anchorPairs.push([starFor(t, r), String(r)]);
                 }
             }
             if (!anchorPairs.length) {
                 const c = info.parentCanon || info.ownCanon;
                 const t = showRef(c);
-                if (t) anchorPairs.push([t, String(c)]);
+                if (t) anchorPairs.push([starFor(t, c), String(c)]);
             }
             // A note or segment with no anchor reference is titled by its title
             // alone. Falling back on the crosslink's own verse labelled a
             // note's header with a link it merely mentions — the one place a
             // crosslink was named where none is named anywhere else.
             const hasTitle = !!(info.title && String(info.title).trim());
-            const anchorText = refListText || showRef(info.parentCanon) || showRef(info.ownCanon);
+            const anchorText = refListText || starFor(showRef(info.parentCanon) || showRef(info.ownCanon), info.ownCanon || info.parentCanon);
             const refLabelText = anchorText || (hasTitle ? ""
-                : (showRef(info.crossRef) || showRef(info.refRaw) || info.refText || ""));
+                : (starFor(showRef(info.crossRef) || showRef(info.refRaw), info.crossRef || info.refRaw) || info.refText || ""));
             // Top: "Reference - Title". Bottom: "Type (Source)".
             const topParts = [refLabelText, info.title].filter(v => v && String(v).trim());
             const topText = topParts.join(" - ");
@@ -12224,10 +13522,20 @@ class StepInterfaceObsidian {
             // resting on it previews the verses before the click.
             while (titleEl.firstChild) titleEl.removeChild(titleEl.firstChild);
             let titleWrote = false;
+            // The highlight groups that belong to this anchor's reference:
+            // only the reference the highlight is on, never its siblings.
+            const hlGroupsFor = (canon) => {
+                const usable = (Array.isArray(hlSpec) ? hlSpec : [])
+                    .filter(g => g && Array.isArray(g.ranges) && g.ranges.length);
+                if (!usable.length) return null;
+                const c = String(canon || "");
+                if (ownRefKey && c && c !== ownRefKey) return null;
+                return usable;
+            };
             if (anchorPairs.length) {
                 anchorPairs.forEach(([label, canon], i) => {
                     if (i) titleEl.appendText(", ");
-                    titleEl.appendChild(this._passageLink(label, canon, webviewEl, info.colour));
+                    titleEl.appendChild(this._passageLink(label, canon, webviewEl, info.colour, hlGroupsFor(canon)));
                 });
                 titleWrote = true;
             }
@@ -12530,6 +13838,14 @@ class StepInterfaceObsidian {
             }
 
             const mdEl = body.createDiv({ cls: "step-bar-popover-body" });
+            // The note this markdown was rendered from. The links in it live
+            // in no workspace view (the popover is a bare div on the
+            // document), so a highlight written onto one of them needs the
+            // path to find the note to rewrite.
+            try {
+                mdEl.dataset.stepNotePath = sourcePath;
+                body.dataset.stepNotePath = sourcePath;
+            } catch (e) { /* dataset gone */ }
             mdEl.style.padding = "8px 14px 10px 14px";
             // The markdown body is its own scroll container: the title block
             // above it stays put and the note scrolls underneath. Without
@@ -12753,8 +14069,9 @@ class StepInterfaceObsidian {
                     if (!needle) return;
                     while (leftover.includes(needle)) leftover = leftover.split(needle).join("");
                 });
-                // Drop punctuation-only remains ("|", "—", "()", ":") too.
-                leftover = leftover.replace(/[|\-–—:;,·•·()\[\]{}"“”'’«»]/g, "");
+                // Drop punctuation-only remains ("|", "—", "()", ":") too,
+                // and the "*" a highlighted reference's link text carries.
+                leftover = leftover.replace(/[|\-–—:;,·•·()\[\]{}"“”'’«»*]/g, "");
                 if (!leftover && !hasLink) {
                     mdEl.style.display = "none";
                     mdEl.style.padding = "0";
@@ -12904,7 +14221,19 @@ class LinkPopout {
         const win = doc.defaultView;
         if (win) {
             this.plugin.registerDomEvent(win, "mouseout", (evt) => {
-                if (!evt.relatedTarget && !this._inPreview) this.hide();
+                if (evt.relatedTarget || this._inPreview) return;
+                // The pointer leaving the window (or an element being replaced
+                // under it) is not the reader leaving the box they have just
+                // selected words in.
+                if (this._selectingInBox || this._selectionIn(this.active)) return;
+                // Nor is it, for a moment, right after the words were recorded
+                // and the selection that held the box open went with them.
+                const held = this.active && this.active._stepHold;
+                if (held && held > Date.now()) {
+                    try { if (this.active._stepScheduleHide) this.active._stepScheduleHide(); } catch (e) {}
+                    return;
+                }
+                this.hide();
             });
         }
     }
@@ -12913,24 +14242,129 @@ class LinkPopout {
         this.hide();
     }
 
+    // The note a link was rendered from: the file of the view holding it, or
+    // the path stamped on the container that rendered it (a bar popover's
+    // note, which lives in no view at all). Empty when neither answers.
+    _notePathOf(linkEl) {
+        if (!linkEl) return "";
+        try {
+            let view = null;
+            this.plugin.app.workspace.iterateAllLeaves((leaf) => {
+                if (view) return;
+                const v = leaf && leaf.view;
+                if (v && v.containerEl && linkEl.closest && v.containerEl.contains(linkEl)) view = v;
+            });
+            if (view && view.file && view.file.path) return view.file.path;
+        } catch (e) { /* fall through to the stamped path */ }
+        try {
+            const holder = linkEl.closest && linkEl.closest("[data-step-note-path]");
+            if (holder) return holder.getAttribute("data-step-note-path") || "";
+        } catch (e) { /* none */ }
+        return "";
+    }
+
+    // The markdown source line a Live Preview element sits on, read from the
+    // CodeMirror view. A collapsed link in Live Preview is drawn as just its
+    // label ("Psalms 107"): the URL — and so its #h highlight — is in the
+    // note's source and nowhere in the DOM. The source line is the only place
+    // it can be read from when the link is not expanded.
+    _sourceLineOf(targetEl) {
+        try {
+            const root = targetEl.closest && (targetEl.closest(".cm-editor") || targetEl.closest(".cm-content"));
+            if (!root) return "";
+            const views = [];
+            try {
+                const ws = this.plugin.app.workspace;
+                if (ws && ws.activeEditor && ws.activeEditor.editor) views.push(ws.activeEditor.editor);
+            } catch (e) { /* no active editor */ }
+            try {
+                const ws = this.plugin.app.workspace;
+                ws.iterateAllLeaves((leaf) => {
+                    const v = leaf && leaf.view;
+                    const ed = v && (v.editor || (v.getViewData && v.editor));
+                    if (ed) views.push(ed);
+                });
+            } catch (e) { /* leaves unavailable */ }
+            for (const ed of views) {
+                const cm = ed && ed.cm;
+                if (!cm || !cm.dom || !cm.dom.contains(targetEl)) continue;
+                if (typeof cm.posAtDOM !== "function" || !cm.state || !cm.state.doc) continue;
+                const pos = cm.posAtDOM(targetEl, 0);
+                const line = cm.state.doc.lineAt(pos);
+                if (line) return line.text;
+            }
+        } catch (e) { /* no source line */ }
+        return "";
+    }
+
     // The reference under the pointer as a STEP URL, or "".
     _urlUnder(targetEl) {
         if (!targetEl || !targetEl.closest) return "";
+        const prefix = this.plugin.urlPrefix;
+
+        const attrUrl = (el) => {
+            if (!el || !el.getAttribute) return "";
+            const v = (el.getAttribute("data-href") || el.getAttribute("href") || "").trim();
+            if (v && v.startsWith(prefix)) return v;
+            try {
+                const p = el.href;
+                if (typeof p === "string" && p.startsWith(prefix)) return p;
+            } catch (e) { /* not an anchor */ }
+            return "";
+        };
+
+        // A rendered link — reading view's <a>, or Live Preview's link span,
+        // which has no href and carries the URL in data-href only. This must
+        // come before the line text below: in Live Preview the line's text is
+        // just the link's words.
+        const a = targetEl.closest("a[href], a[data-href], [data-href], .cm-underline");
+        if (a) {
+            const u = attrUrl(a);
+            if (u) return u;
+        }
 
         const lineParent = targetEl.closest(".cm-line");
         if (lineParent) {
+            // The link is expanded for editing: the URL is plain text on the line.
             const m = lineParent.textContent.match(/https?:\/\/[^\s)]+/);
             if (m) return m[0];
-        }
+            // Any element in the line that carries the URL as an attribute.
+            let found = "";
+            try {
+                lineParent.querySelectorAll("[data-href], a[href]").forEach((el) => {
+                    if (!found) found = attrUrl(el);
+                });
+            } catch (e) { /* none */ }
+            if (found) return found;
 
-        const a = targetEl.closest("a[href]");
-        if (a && a.href.startsWith(this.plugin.urlPrefix)) return a.href;
+            // A collapsed Live Preview link: only its label is on screen. Read
+            // the markdown source line and take the link with that label —
+            // that is the URL as written, highlight fragment and all.
+            const labelEl = targetEl.closest(".cm-underline, .cm-link, .cm-hmd-internal-link") || targetEl;
+            const label = (labelEl.textContent || "").trim();
+            const src = this._sourceLineOf(targetEl);
+            if (src) {
+                const re = /\[([^\]]*)\]\(\s*(https?:\/\/[^\s)]+)\s*\)/g;
+                let lm;
+                const urls = [];
+                let byLabel = "";
+                while ((lm = re.exec(src)) !== null) {
+                    const url = lm[2];
+                    if (!url.startsWith(prefix)) continue;
+                    urls.push(url);
+                    if (label && lm[1].trim() === label) { byLabel = url; break; }
+                }
+                if (byLabel) return byLabel;
+                // One STEP link on the line: it can only be that one.
+                if (urls.length === 1) return urls[0];
+            }
+        }
 
         // Bare reference text rendered as a link by the editor or by a note's
         // markdown ("Gen 3:16" with no href yet).
         const u = targetEl.closest(".cm-underline");
         if (u) {
-            const t = u.textContent.trim();
+            const t = (u.textContent || "").trim();
             const refPattern =
                 /^[1-3]?\s*[A-Za-z]+(?:\s+[A-Za-z]+)*(?:\s+\d+(?::\d+)?(?:\s*-\s*\d+(?::\d+)?)?)?$/;
             if (refPattern.test(t)) {
@@ -12946,10 +14380,24 @@ class LinkPopout {
     }
 
     _onMouseOver(evt) {
+        // A hover inside the box we drew is not a new hover of a reference:
+        // the box is not inside any link, and rebuilding it (or closing it) on
+        // an event from its own words would take away the passage the reader
+        // is reading (and selecting) inside it.
+        const own = this.active;
+        if (own && evt.target && own.contains && own.contains(evt.target)) return;
+        // Mid-drag in the box the pointer may cross a link on its way; the
+        // box must survive the selection being made in it.
+        if (this._selectingInBox) return;
+
         const url = this._urlUnder(evt.target);
         if (!url || !url.startsWith(this.plugin.urlPrefix)) return;
 
-        const refKey = this.plugin.urlRef_url(url);
+        // The key includes the highlight fragment: a link whose highlight
+        // just changed looks like the same reference, but the box must be
+        // rebuilt to show the new marks.
+        const frag = (String(url).match(HL_FRAGMENT_RE) || [""])[0];
+        const refKey = this.plugin.urlRef_url(url) + "|" + frag;
         if (this._key === refKey) return;
 
         // Any new reference clears leftover highlights.
@@ -13028,7 +14476,12 @@ class LinkPopout {
             zIndex: "1000060",
             fontSize: "13.5px",
             lineHeight: "1.6",
-            fontFamily: "var(--font-interface)"
+            fontFamily: "var(--font-interface)",
+            // Obsidian sets user-select: none on body, and this box is a
+            // child of it: without this the passage text cannot be selected
+            // at all, so the selection that marks words can never be made.
+            userSelect: "text",
+            webkitUserSelect: "text"
         });
 
         doc.body.appendChild(pop);
@@ -13050,6 +14503,13 @@ class LinkPopout {
         const anchorRight = (aRect && aRect.width > 0) ? aRect.right : evt.clientX;
 
         pop._stepAnchorRight = anchorRight;
+        // The link element this box was opened for: a highlight written from
+        // the box goes onto that link in its note.
+        pop._stepLinkEl = anchorEl;
+        // The note the link belongs to, read off the link now — the element
+        // itself may be re-rendered away (the editor rebuilds its line) before
+        // the button is pressed, so the note cannot wait to be looked up then.
+        pop._stepNotePath = this._notePathOf(anchorEl);
         pop.style.top = `${evt.clientY + 15}px`;
         this._position(pop);
 
@@ -13089,6 +14549,25 @@ class LinkPopout {
         }
     }
 
+    // Whether the current selection is inside this box (and covers something).
+    // A box whose words are selected is in use: the selection stays after the
+    // mouse button comes up, so the box must not be hidden out from under it.
+    _selectionIn(pop) {
+        if (!pop) return false;
+        let sel = null;
+        try { sel = (pop.ownerDocument || document).getSelection(); } catch (e) { return false; }
+        if (!sel || !sel.rangeCount || sel.isCollapsed) return false;
+        for (let i = 0; i < sel.rangeCount; i++) {
+            let r = null;
+            try { r = sel.getRangeAt(i); } catch (e) { continue; }
+            if (!r || r.collapsed) continue;
+            const n = r.commonAncestorContainer;
+            const el = n && (n.nodeType === 1 ? n : n.parentElement);
+            if (el && (el === pop || (pop.contains && pop.contains(el)))) return true;
+        }
+        return false;
+    }
+
     async _open(url, evt) {
         const pop = this._build(evt);
         const targetEl = evt.target;
@@ -13097,23 +14576,71 @@ class LinkPopout {
             if (this._hideTimer) clearTimeout(this._hideTimer);
             this._hideTimer = null;
         };
+        const tick = () => {
+            this._hideTimer = null;
+            if (this.active !== pop) return;
+            // The pointer reached the box between leaving the link and this
+            // timer firing: keep it.
+            if (this._inPreview) return;
+            // A highlight was just recorded, which drops the selection that
+            // was holding the box open. The reader is still looking at what
+            // they marked, so the box waits its moment before going.
+            const hold = pop._stepHold ? pop._stepHold - Date.now() : 0;
+            if (hold > 0) { this._hideTimer = setTimeout(tick, hold); return; }
+            // A selection made in the box outlives the press that made it
+            // (and the pointer leaving): the box is still being used to
+            // read the words that were chosen, so it stays.
+            if (this._selectingInBox || this._selectionIn(pop)) return;
+            this.hide();
+        };
         const scheduleHide = () => {
             cancelHide();
-            this._hideTimer = setTimeout(() => {
-                if (this.active !== pop) return;
-                // The pointer reached the box between leaving the link and this
-                // timer firing: keep it.
-                if (this._inPreview) return;
-                this.hide();
-            }, 200);
+            this._hideTimer = setTimeout(tick, 200);
         };
 
         pop.addEventListener("mouseenter", () => {
             this._inPreview = true;
             cancelHide();
         });
+        // Dragging to select text in the box often carries the pointer past
+        // its edge for a moment; leaving must not hide the box while a button
+        // is down inside it — the selection being made goes with it. The end
+        // of the drag (mouseup anywhere in the window) decides again.
+        pop.addEventListener("mousedown", () => {
+            this._selectingInBox = true;
+            this._inPreview = true;
+            cancelHide();
+        });
+        const win = pop.ownerDocument.defaultView || window;
+        const onUp = () => {
+            if (!this._selectingInBox) return;
+            this._selectingInBox = false;
+            if (this.active !== pop) return;
+            let inside = false;
+            try { inside = pop.matches(":hover"); } catch (e) { inside = false; }
+            // A drag can end a pixel outside the box (a selection often does,
+            // especially one made upward). The selection is inside the box, so
+            // the reader's pointer is "in" it as far as the box is concerned —
+            // hiding now would take the passage and its button away before the
+            // button could be clicked.
+            if (!inside && !this._selectionIn(pop)) {
+                this._inPreview = false;
+                if (!this._hideTimer) scheduleHide();
+            }
+        };
+        try { win.addEventListener("mouseup", onUp, true); } catch (e) { /* gone */ }
+        if (this._dragUpCleanup) { try { this._dragUpCleanup(); } catch (e) {} }
+        this._dragUpCleanup = () => { try { win.removeEventListener("mouseup", onUp, true); } catch (e) {} };
+        // The box's own hide test, for the selection-change path: a selection
+        // made in the box keeps it alive, and when that selection goes (the
+        // reader clicked elsewhere) the ordinary hide applies again.
+        pop._stepScheduleHide = scheduleHide;
         pop.addEventListener("mouseleave", () => {
             this._inPreview = false;
+            // A press inside the box is still going, or a selection made in it
+            // is still standing: neither the enter/leave flag nor a hide timer
+            // may act on a pointer that merely stepped off the edge.
+            if (this._selectingInBox || this._selectionIn(pop)) return;
             scheduleHide();
             // Highlights only clear when the pointer leaves the preview.
             this.clearHighlights();
@@ -13151,7 +14678,7 @@ class LinkPopout {
             // flight: lighting the verses now would light the wrong passage.
             if (this.active !== pop) return;
 
-            await this._highlight(urlRef);
+            await this._highlight(urlRef, url);
 
             if (this.active !== pop) return;
 
@@ -13264,11 +14791,21 @@ class LinkPopout {
 
             let combined = "";
             const seen = new Set();
+            // An existing #h... fragment marks words in the version the box
+            // reads (the first the link names); other versions show the
+            // verse whole. The fragment is never sent to the server.
+            const spec = url ? parseHighlightSpec(url) : null;
+            const version = firstVersionOfUrl(url);
+            const fetchUrl = stripHighlightFragment(url);
+            const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;")
+                .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+            // Words are numbered over the reference, verse after verse.
+            let wordCursor = 1;
 
             for (const vRef of verseRefs) {
-                const verseUrl = url.includes("reference=")
-                    ? url.replace(/reference=[^&]+/, `reference=${encodeURIComponent(vRef)}`)
-                    : url;
+                const verseUrl = fetchUrl.includes("reference=")
+                    ? fetchUrl.replace(/reference=[^&]+/, `reference=${encodeURIComponent(vRef)}`)
+                    : fetchUrl;
 
                 const response = await requestUrl({ url: verseUrl });
                 const html = response.text;
@@ -13290,22 +14827,149 @@ class LinkPopout {
                     .replace(/\s*,\s*$/g, "")
                     .trim();
 
+                const marked = highlightMarkup(verseText, wordCursor, spec, version, esc);
+                wordCursor += marked.count;
                 if (!verseText || seen.has(verseText)) continue;
                 seen.add(verseText);
 
                 const [book, chap, verse] = vRef.split(".");
-                combined += `<p><strong>${chap}:${verse}</strong> ${verseText}</p>`;
+                combined += `<p><strong>${chap}:${verse}</strong> ${marked.html}</p>`;
 
                 if (pop === this.active) this._reveal(pop);
             }
 
             if (pop !== this.active) return;
             pop.innerHTML = combined || "<p><i>No English text found.</i></p>";
+            this._wireHighlight(pop, url);
             this._reveal(pop);
         } catch (err) {
             // A request failed after the liveness check passed: the server
             // stopped, or it answered with something that isn't a STEP page.
             if (pop === this.active) this._showOffline(pop);
+        }
+    }
+
+    // The box's passage is, in effect, editable: selecting a run of words
+    // adds them to the highlight on the link straight away (no button to
+    // click), and then drops the selection so the reader sees the mark
+    // itself. Overlapping marks coalesce — selecting 7-20 when 3-8 is marked
+    // leaves one block, 3-20. Clicking a marked block takes those words off
+    // the link again, and an emptied highlight leaves the link bare.
+    _wireHighlight(pop, url) {
+        if (!pop) return;
+        const doc = pop.ownerDocument || document;
+        pop._stepUrl = url;
+
+        const clearSelection = () => {
+            try {
+                const win = pop.ownerDocument.defaultView || window;
+                const sel = win.getSelection && win.getSelection();
+                if (sel && sel.removeAllRanges) sel.removeAllRanges();
+            } catch (e) { /* no selection left */ }
+        };
+        // Write `groups` onto the link and re-mark the passage from them.
+        const commit = async (groups) => {
+            let done = false;
+            try {
+                done = await this.plugin.applyHighlightToLink(
+                    pop._stepLinkEl, groups, pop._stepUrl, pop._stepNotePath);
+            } catch (e) { done = false; }
+            if (!done) {
+                // Say why rather than failing silently: the words are not
+                // recorded anywhere until the link in the note carries them.
+                try {
+                    new Notice("STEP: the link was not updated \u2014 "
+                        + (this.plugin._lastHighlightFail || "unknown reason"));
+                } catch (e) { /* no notice available */ }
+                return false;
+            }
+            clearSelection();
+            // The selection that held the box open has just gone, while the
+            // reader is looking at what they marked: keep the box a moment.
+            pop._stepHold = Date.now() + 1200;
+            // A click follows the mouseup that made a selection; it must not
+            // be read as a click on the marked block just made.
+            pop._stepJustApplied = true;
+            setTimeout(() => { pop._stepJustApplied = false; }, 600);
+            // Re-mark the passage text with the words now recorded.
+            const nextUrl = withHighlightSpec(pop._stepUrl, groups);
+            const urlRef = this.plugin.url_urlRef(nextUrl);
+            const refs = urlRef ? (this.plugin.urlRef_verseListArray(urlRef) || []) : [];
+            if (this.active === pop && refs.length) {
+                try { await this._renderText(pop, refs, nextUrl); } catch (e) { /* the box stays as it was */ }
+            }
+            return true;
+        };
+
+        // A click on a marked block unmarks those words.
+        if (!pop._stepClickWired) {
+            pop._stepClickWired = true;
+            pop.addEventListener("mousedown", () => { pop._stepJustApplied = false; });
+            pop.addEventListener("click", async (ev) => {
+                const span = ev.target && ev.target.closest ? ev.target.closest(".step-hl-word") : null;
+                if (!span || !pop.contains(span)) return;
+                ev.preventDefault();
+                ev.stopPropagation();
+                if (pop._stepJustApplied) { pop._stepJustApplied = false; return; }
+                if (this._applyingHighlight) return;
+                const a = parseInt(span.getAttribute("data-hl-a"), 10);
+                const b = parseInt(span.getAttribute("data-hl-b"), 10);
+                if (!(a > 0) || !(b >= a)) return;
+                const cur = parseHighlightSpec(pop._stepUrl) || [];
+                this._applyingHighlight = true;
+                try { await commit(removeHighlightWords(cur, a, b)); }
+                finally { this._applyingHighlight = false; }
+            });
+        }
+
+        let timer = null;
+        const applySelection = async () => {
+            if (this.active !== pop || this._applyingHighlight) return;
+            const ranges = highlightSelectionRanges(pop);
+            if (!ranges) return;
+            const cur = parseHighlightSpec(pop._stepUrl) || [];
+            const merged = mergeHighlightGroups(cur, firstVersionOfUrl(pop._stepUrl), ranges);
+            // Held from the moment the words are chosen: clearing the selection
+            // is part of recording them, and the box must outlast that.
+            pop._stepHold = Date.now() + 1200;
+            this._applyingHighlight = true;
+            try { await commit(merged); }
+            finally { this._applyingHighlight = false; }
+        };
+        pop._stepApplySelection = applySelection;
+
+        const onSel = () => {
+            if (this.active !== pop) return;
+            if (timer) { clearTimeout(timer); timer = null; }
+            // The words chosen are recorded once the selection settles (the
+            // timer is reset while a drag is still going and the mouseup
+            // below takes it straight away).
+            if (highlightSelectionRanges(pop)) {
+                timer = setTimeout(() => { timer = null; applySelection(); }, 350);
+            }
+            // The selection that kept the box alive is gone (a click elsewhere
+            // collapses it): nothing holds the box open any more, so let the
+            // ordinary leave-and-hide rule run.
+            if (!this._selectionIn(pop) && !this._inPreview && !this._selectingInBox) {
+                try { if (pop._stepScheduleHide) pop._stepScheduleHide(); } catch (e) { /* gone */ }
+            }
+        };
+        doc.addEventListener("selectionchange", onSel);
+        if (this._selCleanup) { try { this._selCleanup(); } catch (e) {} }
+        this._selCleanup = () => {
+            try { doc.removeEventListener("selectionchange", onSel); } catch (e) {}
+            if (timer) { clearTimeout(timer); timer = null; }
+        };
+
+        // Releasing the mouse in the box ends the selection: record it now
+        // rather than after the debounce.
+        if (!pop._stepUpWired) {
+            pop._stepUpWired = true;
+            pop.addEventListener("mouseup", () => setTimeout(() => {
+                if (this.active !== pop) return;
+                const f = pop._stepApplySelection;
+                if (f) f();
+            }, 0));
         }
     }
 
@@ -13324,6 +14988,9 @@ class LinkPopout {
         if (this._hideTimer) clearTimeout(this._hideTimer);
         this._hideTimer = null;
         this._inPreview = false;
+        this._selectingInBox = false;
+        if (this._dragUpCleanup) { try { this._dragUpCleanup(); } catch (e) {} this._dragUpCleanup = null; }
+        if (this._selCleanup) { try { this._selCleanup(); } catch (e) {} this._selCleanup = null; }
         if (this.active) {
             try { this.active.remove(); } catch (e) {}
             this.active = null;
@@ -13369,7 +15036,7 @@ class LinkPopout {
         return false;
     }
 
-    async _highlight(urlRef) {
+    async _highlight(urlRef, url) {
         if (!urlRef.includes(".")) return;
 
         const plugin = this.plugin;
@@ -13377,6 +15044,10 @@ class LinkPopout {
 
         const hoverSet = new Set(plugin.urlRef_verseListArray(urlRef) || []);
         if (!hoverSet.size) return;
+        // A granular highlight in the link's #h fragment: the named words are
+        // washed, in the version they were chosen in; other versions wash
+        // the verse whole.
+        const spec = url ? parseHighlightSpec(url) : null;
 
         for (const wvEl of wvEls) {
             const pageUrl = wvEl.getURL?.() || "";
@@ -13385,11 +15056,15 @@ class LinkPopout {
 
             const matched = pageRefs.filter(r => hoverSet.has(r));
             if (matched.length === 0) continue;
+            const pageVersion = (typeof versionsOfUrl === "function" ? versionsOfUrl(pageUrl)[0] : "") || "";
 
             await wvEl.executeJavaScript(`
                 (function() {
                     document.querySelectorAll(".step-ref-hover").forEach(el =>
                         el.classList.remove("step-ref-hover"));
+                    if (window.__stepDOM && window.__stepDOM.unwrapWords) {
+                        try { window.__stepDOM.unwrapWords("step-ref-hover-word"); } catch (e) {}
+                    }
 
                     const existing = document.getElementById("step-linker-ref-style");
                     if (existing) existing.remove();
@@ -13401,6 +15076,12 @@ class LinkPopout {
                             "  background-color: rgba(190, 190, 163, 0.12) !important;",
                             "  outline: 1px solid #cacda600 !important;",
                             "  border-radius: 3px;",
+                            "}",
+                            ".step-ref-hover-word {",
+                            "  background-color: rgba(190, 190, 190, 0.10) !important;",
+                            "  border-radius: 3px;",
+                            "  -webkit-box-decoration-break: clone;",
+                            "  box-decoration-break: clone;",
                             "}"
                         ].join("\\n");
                         document.head.appendChild(style);
@@ -13408,6 +15089,8 @@ class LinkPopout {
 
                     // Canonical matched set from the plugin
                     const targetSet = new Set(${JSON.stringify(matched)});
+                    const spec = ${JSON.stringify(spec)};
+                    const pageVersion = ${JSON.stringify(pageVersion)};
 
                     // Same conversion the dots use
                     const bookMap = window.__stepDotBookMap || {};
@@ -13418,12 +15101,74 @@ class LinkPopout {
                         return [full.replace(/\\s+/g, ""), parts[1], parts[2]].filter(x => x !== undefined).join(".");
                     };
 
+                    // The ranges applying to this page's version (as
+                    // highlightSpecForVersion does on the plugin side).
+                    const rangesFor = (groups, version) => {
+                        if (!groups || !groups.length) return null;
+                        const want = String(version == null ? "" : version).toLowerCase();
+                        let out = [];
+                        let matchedVersion = false;
+                        for (const g of groups) {
+                            const gv = String(g.version || "").toLowerCase();
+                            if (!gv || gv === want) { matchedVersion = true; out = out.concat(g.ranges || []); }
+                        }
+                        if (!matchedVersion) return null;
+                        return out;
+                    };
+                    const ranges = spec ? rangesFor(spec, pageVersion) : null;
+                    // The version a verse is read in. The page stamps each
+                    // verse with its panel's version during the layout pass
+                    // (__ver) and that is what the bar painting and the bar's
+                    // highlight bands read. Looked up by containment instead,
+                    // a panel with no element of its own has cont = the page
+                    // body, which contains every verse: the first such panel
+                    // answered for the other columns too, the version never
+                    // matched the highlight's, and the verse was washed whole
+                    // rather than its named words.
+                    const verOf = (verse) => {
+                        const own = verse && verse.__ver;
+                        if (typeof own === "string" && own) return own;
+                        const panels = window.__stepPanels || [];
+                        for (let i = 0; i < panels.length; i++) {
+                            const pn = panels[i];
+                            if (pn && pn.version && pn.cont && pn.cont.contains(verse)) return pn.version;
+                        }
+                        return pageVersion;
+                    };
+
+                    const elsByCanon = new Map();
                     document.querySelectorAll("a.verseLink").forEach(a => {
                         const canon = toCanon(a.getAttribute("name") || "");
-                        if (canon && targetSet.has(canon)) {
-                            const verse = a.closest(".verse");
-                            if (verse) verse.classList.add("step-ref-hover");
-                        }
+                        if (!canon || !targetSet.has(canon)) return;
+                        const verse = a.closest(".verse");
+                        if (!verse) return;
+                        if (!elsByCanon.has(canon)) elsByCanon.set(canon, []);
+                        if (elsByCanon.get(canon).indexOf(verse) < 0) elsByCanon.get(canon).push(verse);
+                    });
+
+                    const ordered = ${JSON.stringify(matched)};
+                    const dom = window.__stepDOM;
+                    let wordCursor = 1;
+                    ordered.forEach(canon => {
+                        const els = elsByCanon.get(canon) || [];
+                        if (!els.length) return;
+                        const words = (dom && dom._verseWords) ? dom._verseWords(els[0]).length : 0;
+                        const start = wordCursor;
+                        const end = wordCursor + words - 1;
+                        els.forEach(verse => {
+                            const vr = spec ? rangesFor(spec, verOf(verse)) : null;
+                            if (!spec) {
+                                verse.classList.add("step-ref-hover");
+                            } else if (vr) {
+                                if (vr.some(r => r[0] <= end && r[1] >= start)) {
+                                    if (dom && dom.wrapWords) dom.wrapWords(verse, vr, start, "step-ref-hover-word", null);
+                                    else verse.classList.add("step-ref-hover");
+                                }
+                            } else {
+                                verse.classList.add("step-ref-hover");
+                            }
+                        });
+                        wordCursor = end + 1;
                     });
                 })();
             `);
@@ -13437,6 +15182,9 @@ class LinkPopout {
                 wvEl.executeJavaScript(`
                     document.querySelectorAll(".step-ref-hover").forEach(el =>
                         el.classList.remove("step-ref-hover"));
+                    if (window.__stepDOM && window.__stepDOM.unwrapWords) {
+                        try { window.__stepDOM.unwrapWords("step-ref-hover-word"); } catch (e) {}
+                    }
                 `).catch(() => { });
             }
         }

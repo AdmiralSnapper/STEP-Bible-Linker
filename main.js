@@ -319,11 +319,12 @@ function highlightSelectionRanges(container) {
             blocks.push(block);
         }
     }
-    // A verse whose every word is selected is not a granular highlight: the
-    // selection is just that verse (or those verses) whole, which the
-    // reference already names. Only the words of a partly selected verse
-    // are marked — so whole verses are dropped here, and a selection of
-    // complete verses only yields nothing at all.
+    // A selection of complete verses only is not a granular highlight: the
+    // reference already names those verses, so nothing is marked. But once
+    // any verse is only partly selected the highlight is the whole selection
+    // — the complete verses inside it are marked too, not dropped — so a
+    // selection from the middle of verse 1 to the end of verse 2 marks all of
+    // it rather than just the tail of verse 1.
     const totals = new Map();
     words.forEach((hit, i) => {
         const b = blocks[i];
@@ -332,12 +333,12 @@ function highlightSelectionRanges(container) {
         if (hit) t.hit++;
         totals.set(b, t);
     });
-    const wholeVerse = (b) => { const t = totals.get(b); return !!t && t.all > 0 && t.hit === t.all; };
+    const touched = Array.from(totals.values()).filter((t) => t.hit > 0);
+    if (touched.length && touched.every((t) => t.all > 0 && t.hit === t.all)) return null;
     const out = [];
     let any = false;
     words.forEach((hit, i) => {
         if (!hit) return;
-        if (wholeVerse(blocks[i])) return;
         any = true;
         const n = i + 1;
         const last = out[out.length - 1];
@@ -5189,32 +5190,32 @@ module.exports = class StepBibleLinkerPlugin extends Plugin {
             const ranges = [];
             const versions = new Set();
             let ok = true;
+            // Whether every verse of the reference was selected whole. A
+            // selection of complete verses is just the reference again, so it
+            // records no highlight. But once any verse is only partly
+            // selected, the highlight is the whole selection: the complete
+            // verses inside it are marked along with the partial ends, not
+            // dropped — a selection from the middle of verse 4 to the end of
+            // verse 6 marks all of 4-6, not just the tail of verse 4.
+            let allWhole = true;
             for (const v of verses) {
                 const e = byCanon.get(v);
                 if (!e) { ok = false; break; }
                 const count = parseInt(e.count, 10) || 0;
-                // A verse selected whole is not a granular highlight: the
-                // reference already names it, so no words are recorded for
-                // it. Only a part of a verse is marked, and a selection of
-                // complete verses leaves nothing to write. The verse still
-                // advances the numbering (words are numbered over the whole
-                // reference), so a partly selected later verse keeps its
-                // right numbers.
                 const words = collapseHighlightRanges(e.words || []);
                 const wholeVerse = count > 0 && words.length === 1
                     && words[0][0] <= 1 && words[0][1] >= count;
-                if (!wholeVerse) {
-                    for (const r of words) {
-                        const from = offset + r[0];
-                        const to = offset + r[1];
-                        if (!(from > 0) || to < from) continue;
-                        ranges.push([from, to]);
-                    }
+                if (!wholeVerse) allWhole = false;
+                for (const r of words) {
+                    const from = offset + r[0];
+                    const to = offset + r[1];
+                    if (!(from > 0) || to < from) continue;
+                    ranges.push([from, to]);
                     versions.add(String(e.version || ""));
                 }
                 offset += count;
             }
-            if (!ok || !ranges.length) continue;
+            if (!ok || !ranges.length || allWhole) continue;
             // One version per group: the column the words were picked from.
             const version = versions.size === 1 ? [...versions][0] : "";
             ranges.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
@@ -9603,12 +9604,12 @@ class StepInterfaceDOM {
         window.__stepSelHook = true;
     }
 
-    // The chip sits immediately right of STEP's own search controls rather
-    // than in the page corner, so it reads as part of the toolbar. STEP's
-    // toolbar markup differs between builds, so the anchor is looked for by
-    // a short list of likely selectors, then by any visible search-ish
-    // element in the bar. If none is found the chip keeps its fallback
-    // position at the left edge, which is still out of the way.
+    // The chip sits in the middle of the STEP page, on the toolbar's own row
+    // rather than next to STEP's search controls, so it reads as part of the
+    // toolbar while staying out of the way of the text on either side. STEP's
+    // toolbar markup differs between builds, so the row is taken from a short
+    // list of likely selectors, then from any visible search-ish element in
+    // the bar. If none is found the chip keeps its fallback row at the top.
     placeAddChip(chip) {
         const nav = document.getElementById("stepnavbar");
         const root = nav || document.body;
@@ -9630,17 +9631,42 @@ class StepInterfaceDOM {
             return cands.length ? cands[cands.length - 1] : null;
         })();
 
+        // The chip is centred across the page rather than tucked against the
+        // search controls. The centre is taken from the widest column of
+        // verses rather than the window, so a narrow side pane on the right
+        // (or left) does not pull it off the main text.
+        const centreX = () => {
+            const de = document.documentElement;
+            const vw = (de && de.clientWidth) || window.innerWidth || 0;
+            let best = null;
+            const panels = Array.isArray(window.__stepPanels) ? window.__stepPanels : [];
+            for (const p of panels) {
+                const c = p && p.cont;
+                if (!c || !c.getBoundingClientRect) continue;
+                // A panel with no element of its own reports the page body;
+                // its rect says nothing about the column, so skip it.
+                if (c === document.body || c === document.documentElement) continue;
+                const rr = c.getBoundingClientRect();
+                if (!(rr.width > 0)) continue;
+                if (!best || rr.width > best.width) best = rr;
+            }
+            if (best) return best.left + best.width / 2;
+            return vw / 2;
+        };
+
         const apply = () => {
             if (!chip.isConnected) return false;
+            const de = document.documentElement;
+            const vw = (de && de.clientWidth) || window.innerWidth || 0;
+            const w = chip.offsetWidth || 0;
+            const left = Math.max(4, Math.min(Math.round(centreX() - w / 2), Math.max(4, vw - w - 4)));
+            chip.style.left = left + "px";
             if (!anchor || !anchor.isConnected) {
-                chip.style.left = "12px";
                 chip.style.top = "8px";
                 return false;
             }
             const r = anchor.getBoundingClientRect();
             if (!r.width) return false;
-            const gap = 8;
-            chip.style.left = Math.round(r.right + gap) + "px";
             chip.style.top = Math.round(r.top + (r.height - chip.offsetHeight) / 2) + "px";
             return true;
         };
@@ -9850,21 +9876,31 @@ class StepInterfaceDOM {
                 ".step-note-overflow[data-armed='1'] { width: 6px; opacity: 1; }",
                 ".step-note-overflow[data-hold='1'] { width: 6px; opacity: 1; }",
                 ".step-note-overflow[data-lane-hover='1'] { width: 6px; opacity: 1; }",
-                // Bar hover/pin: an underline in the bar's own colour.
-                // Distinct from the link preview's background wash (which
-                // lives in its own injected stylesheet) so the two can be
-                // on screen at once without either clearing the other.
-                ".verse.step-bar-lit {",
-                "  text-decoration: underline !important;",
-                "  text-decoration-color: " + barRgba + " !important;",
-                "  text-decoration-thickness: 2px !important;",
-                "  text-underline-offset: 2px !important;",
-                "}",
-                ".step-bar-lit-word {",
-                "  text-decoration: underline !important;",
-                "  text-decoration-color: " + barRgba + " !important;",
-                "  text-decoration-thickness: 2px !important;",
-                "  text-underline-offset: 2px !important;",
+                // Bar hover/pin: ONE outline around the whole lit section,
+                // in the bar's own colour, rather than an underline under
+                // each line of it. Distinct from the link preview's wash
+                // (which lives in its own injected stylesheet) so the two
+                // can be on screen at once without either clearing the
+                // other.
+                //
+                // The outline is an SVG the paint pass places in the panel
+                // (see _drawOutline) whose path traces the edge of the
+                // marked text itself: the words carry no style of their
+                // own, and the frame follows the text rather than bounding
+                // it in a rectangle, so a highlight that starts mid-line
+                // does not box in the unmarked words beside it. The stroke
+                // is set on the path (it follows the bar's colour).
+                ".step-hl-outline {",
+                "  position: absolute;",
+                "  left: 0; top: 0;",
+                // Sized from the path itself (width/height attributes on the
+                // element), never from the container: 100% of the panel is
+                // only as tall as the pane, and STEP's own stylesheet clips
+                // <svg> (bootstrap: svg:not(:root) { overflow: hidden }),
+                // which cut the outline off at a fixed line down the page.
+                "  overflow: visible !important;",
+                "  pointer-events: none;",
+                "  z-index: 4;",
                 "}",
                 ".step-note-tip {",
                 "  position: fixed; z-index: 1000000;",
@@ -10340,7 +10376,7 @@ class StepInterfaceDOM {
             if (!ranges || !ranges.length) return null;
             const rects = [];
             // Words are numbered over the reference, verse after verse, the
-            // same count _paintLit makes when it underlines them.
+            // same count _paintLit makes when it marks them.
             let cursor = 1;
             for (let i = item.e.min; i <= item.e.max; i++) {
                 const v = verses[i];
@@ -11062,8 +11098,10 @@ class StepInterfaceDOM {
 
     // Wrap the words of a verse that fall in the given word ranges (numbered
     // from `startWord` over the reference) in spans of that class. Returns the
-    // number of words wrapped. Unwrapped by unwrapWords.
-    wrapWords(verseEl, wordRanges, startWord, className, colour) {
+    // number of words wrapped. Unwrapped by unwrapWords. If `created` is an
+    // array, the span elements made are pushed onto it (the caller may need
+    // them to measure what it marked).
+    wrapWords(verseEl, wordRanges, startWord, className, colour, created) {
         if (!verseEl || !Array.isArray(wordRanges) || !wordRanges.length) return 0;
         const words = this._verseWords(verseEl);
         // Every marked word, in reading order, with its global word number.
@@ -11076,8 +11114,12 @@ class StepInterfaceDOM {
         if (!marked.length) return 0;
         const doc = verseEl.ownerDocument || document;
         // Elements the highlight must never enclose: the verse number, the
-        // verse link, the plugin's own bars.
-        const BLOCKERS = "a.verseLink, sup, .step-note-bar, .step-note-range, .step-note-overflow, .step-note-tip, script, style";
+        // verse link, the plugin's own bars. A footnote marker (a <sup> in
+        // the verse text: the little letters STEP puts between words) is NOT
+        // one of them: a run of marked words goes on across it, so the
+        // highlight and the underline are one block over the words either
+        // side of the marker, marker included, instead of two around it.
+        const BLOCKERS = "a.verseLink, .step-note-bar, .step-note-range, .step-note-overflow, .step-note-tip, script, style";
         // Is there such an element between the end of word `a` and the start
         // of word `b`? Then the run has to break there.
         const blocked = (a, b) => {
@@ -11112,9 +11154,10 @@ class StepInterfaceDOM {
                 const frag = range.extractContents();
                 const span = doc.createElement("span");
                 span.className = className;
-                if (colour && span.style) span.style.setProperty("text-decoration-color", colour, "important");
+                if (colour && span.style) span.style.setProperty("background-image", "linear-gradient(" + colour + ", " + colour + ")", "important");
                 span.appendChild(frag);
                 range.insertNode(span);
+                if (Array.isArray(created)) created.push(span);
             } catch (e) { /* leave those words as they were */ }
         });
         return marked.length;
@@ -11144,9 +11187,10 @@ class StepInterfaceDOM {
             document.querySelectorAll(".verse.step-bar-lit").forEach(el => {
                 el.classList.remove("step-bar-lit");
                 // The colour is inline (it follows the bar), so it goes too.
-                if (el.style) el.style.removeProperty("text-decoration-color");
+                if (el.style) { el.style.removeProperty("text-decoration-color"); el.style.removeProperty("background-image"); }
             });
             this.unwrapWords("step-bar-lit-word");
+            document.querySelectorAll(".step-hl-outline").forEach(el => el.remove());
             document.querySelectorAll(".step-note-bar.step-bar-expand").forEach(el => {
                 el.classList.remove("step-bar-expand");
             });
@@ -11210,11 +11254,15 @@ class StepInterfaceDOM {
             const page = entry.page || "";
             const range = entry.range || "";
             const els = [];
-            // This bar's own colour: the underline must match the bar, not
+            // What this entry marked: its word-run spans (step-bar-lit-word)
+            // and any whole verse it fell back to (step-bar-lit). The outline
+            // box is measured from these.
+            const marks = [];
+            // This bar's own colour: the outline must match the bar, not
             // one global setting (a typed note's bar is its type's colour).
             const col = this.litRgba(this.litColourOf(id));
             // A granular highlight (#h1-3ESV): the words named are
-            // underlined and the rest of the reference is not.
+            // marked and the rest of the reference is not.
             const content = id && (window.__stepTypedData || {}).contentOf
                 ? window.__stepTypedData.contentOf[id] : null;
             const spec = content && Array.isArray(content.hl) && content.hl.length ? content.hl : null;
@@ -11232,17 +11280,13 @@ class StepInterfaceDOM {
                 wordCursor = end + 1;
                 if (spec && ranges) {
                     if (ranges.some(r => r[0] <= end && r[1] >= start)) {
-                        this.wrapWords(v.verse, ranges, start, "step-bar-lit-word", col);
+                        this.wrapWords(v.verse, ranges, start, "step-bar-lit-word", null, marks);
                     }
                 } else {
                     // No spec at all, or one naming other versions only: the
-                    // verse is underlined whole.
+                    // verse is marked whole.
                     v.verse.classList.add("step-bar-lit");
-                    // !important, because the stylesheet's own underline rule (the
-                    // fallback for a bar whose colour can't be resolved) is also
-                    // !important: a plain inline value loses to it, and every
-                    // underline came out in the note-lines colour.
-                    if (col && v.verse.style) v.verse.style.setProperty("text-decoration-color", col, "important");
+                    marks.push(v.verse);
                 }
                 els.push(v.verse);
             };
@@ -11270,12 +11314,394 @@ class StepInterfaceDOM {
                     if (cmp(q, lo) >= 0 && cmp(q, hi) <= 0) lit(v);
                 });
             }
+            this._drawOutline(marks, col);
             for (const el of els) allEls.push(el);
         });
         // One note, one thing: widen every bar of each lit note's group and
         // fill the crosslinks written in it.
         this._syncGroups(list);
         window.__stepHl = { els: allEls, bars: [], page: "" };
+    }
+
+    // The client rects a mark covers: the rects of the words it marks, one
+    // per line fragment. Measuring the words' text (not the span's own box)
+    // leaves out STEP's footnote markers (<sup>), whose raised, padded
+    // letters would otherwise bulge the outline: the frame then runs
+    // straight past them, like the rest of the text.
+    _markRects(el) {
+        if (!el || !el.getBoundingClientRect) return [];
+        const words = this._verseWords(el);
+        const out = [];
+        const add = (node, start, end) => {
+            try {
+                const rg = document.createRange();
+                rg.setStart(node, start);
+                rg.setEnd(node, end);
+                const rs = rg.getClientRects ? rg.getClientRects() : null;
+                if (rs && rs.length) { for (let i = 0; i < rs.length; i++) out.push(rs[i]); return; }
+            } catch (e) { /* fall through */ }
+            const r = el.getBoundingClientRect();
+            if (r && r.width > 0 && r.height > 0) out.push(r);
+        };
+        // One range per text node, over its first-to-last marked word: the
+        // spaces between words are inside the frame with them.
+        let cur = null;
+        words.forEach((w) => {
+            if (cur && cur.node === w.node) { cur.end = Math.max(cur.end, w.end); return; }
+            if (cur) add(cur.node, cur.start, cur.end);
+            cur = { node: w.node, start: w.start, end: w.end };
+        });
+        if (cur) add(cur.node, cur.start, cur.end);
+        return out;
+    }
+
+    // The outline is the bar colour at a firmer alpha than the underline used:
+    // a 2 px frame at 0.55 reads as a smudge around the text.
+    _outlineColour(col) {
+        const s = String(col || this.litRgba(null) || "").trim();
+        return s.replace(/,\s*0?\.\d+\s*\)\s*$/, ",0.85)");
+    }
+
+    // One outline around everything a lit bar marks — the whole highlighted
+    // section — instead of a line under each of its lines. It follows the
+    // marked words themselves: their line rects are grouped into lines, the
+    // lines are unioned cell by cell, and the union's edge is drawn as an SVG
+    // path. Placed inside the panel (not fixed to the page) so it scrolls
+    // with the text, and measured in the panel's own coordinates the way the
+    // bars are.
+    _drawOutline(marks, col) {
+        if (!Array.isArray(marks) || !marks.length) return;
+        const panels = Array.isArray(window.__stepPanels) ? window.__stepPanels : [];
+        const byCont = new Map();
+        marks.forEach((el, mi) => {
+            if (!el || !el.getBoundingClientRect) return;
+            let cont = null;
+            for (const p of panels) {
+                if (p && p.cont && p.cont.contains && p.cont.contains(el)) { cont = p.cont; break; }
+            }
+            if (!cont || !cont.getBoundingClientRect) return;
+            if (!byCont.has(cont)) byCont.set(cont, []);
+            byCont.get(cont).push({ el, mi });
+        });
+        const NS = "http://www.w3.org/2000/svg";
+        const pad = 3;
+        byCont.forEach((list, cont) => {
+            const cr = cont.getBoundingClientRect();
+            const sx = cont.scrollLeft || 0, sy = cont.scrollTop || 0;
+            // Every marked word's line fragment, in the panel's coordinates.
+            const items = [];
+            list.forEach(({ el, mi }) => {
+                this._markRects(el).forEach((r) => {
+                    if (!r || !(r.width > 0) || !(r.height > 0)) return;
+                    items.push({
+                        l: r.left - cr.left + sx, r: r.right - cr.left + sx,
+                        t: r.top - cr.top + sy, b: r.bottom - cr.top + sy, mi
+                    });
+                });
+            });
+            if (!items.length) return;
+            // Group the fragments into lines: rects whose vertical centres
+            // sit within half a line height of each other are one line.
+            items.sort((a, b) => (a.t - b.t) || (a.l - b.l));
+            const lines = [];
+            items.forEach((it) => {
+                const h = it.b - it.t;
+                const cy = (it.t + it.b) / 2;
+                const last = lines[lines.length - 1];
+                if (last && Math.abs(cy - last.cy) <= last.h * 0.5) {
+                    last.l = Math.min(last.l, it.l);
+                    last.r = Math.max(last.r, it.r);
+                    last.t = Math.min(last.t, it.t);
+                    last.b = Math.max(last.b, it.b);
+                    last.marks.add(it.mi);
+                    return;
+                }
+                lines.push({ l: it.l, r: it.r, t: it.t, b: it.b, cy, h, marks: new Set([it.mi]) });
+                lines[lines.length - 1].idx = lines.length - 1;
+            });
+            // One height for every line: a line holding a taller inline (a
+            // footnote marker, a raised glyph) is re-centred on the common
+            // height rather than made taller, so the frame's top and bottom
+            // edges stay straight.
+            const hs = lines.map((L) => L.b - L.t).sort((a, b) => a - b);
+            const H = hs[Math.floor(hs.length / 2)] || 0;
+            if (H > 0) {
+                lines.forEach((L) => {
+                    const cy = (L.t + L.b) / 2;
+                    L.t = cy - H / 2;
+                    L.b = cy + H / 2;
+                });
+            }
+            // The outline is as simple as it can be: every line's marked text
+            // is a band, and a band joins the block above it whenever the
+            // one rectangle around them both still holds only highlighted
+            // text. The slack a merge adds — the leading between lines, the
+            // corner before a short last line — is tested for text, so a
+            // whole chapter (or any highlight wrapping over lines, verses or
+            // paragraphs) becomes a single box, while a highlight beginning
+            // or ending mid-line keeps a notch exactly where the other text
+            // is, and nowhere else.
+            const markEls = list.map((x) => x.el);
+            const held = (node) => markEls.some((m) => m && m.contains && m.contains(node));
+            // Text in the panel that the highlight does not cover. Anything
+            // here inside a candidate rectangle means the merge would take in
+            // words it should not. Punctuation alone is not text: a comma or
+            // question mark at the end of a marked phrase belongs with it.
+            // STEP's own furniture (verse links, footnote markers, the note
+            // bars) is not text either.
+            const others = [];
+            {
+                const walker = document.createTreeWalker(cont, NodeFilter.SHOW_TEXT, null);
+                let nd;
+                while ((nd = walker.nextNode())) {
+                    const val = nd.nodeValue || "";
+                    if (!/[\p{L}\p{N}]/u.test(val)) continue;
+                    if (held(nd)) continue;
+                    const pe = nd.parentElement;
+                    if (pe && pe.closest && pe.closest("a.verseLink, sup, .step-note-bar, .step-note-range, .step-note-overflow, .step-note-tip, script, style")) continue;
+                    others.push(nd);
+                }
+            }
+            const rectCache = new Map();
+            const rectsOf = (nd) => {
+                if (rectCache.has(nd)) return rectCache.get(nd);
+                const rs = [];
+                try {
+                    const rg = document.createRange();
+                    rg.selectNodeContents(nd);
+                    const list2 = rg.getClientRects();
+                    for (let i = 0; i < list2.length; i++) {
+                        const q = list2[i];
+                        if (q.width > 0 && q.height > 0) rs.push(q);
+                    }
+                } catch (e) { /* ignore */ }
+                rectCache.set(nd, rs);
+                return rs;
+            };
+            // Is a rectangle of panel coordinates clear of unmarked text?
+            const regionClear = (x0, y0, x1, y1) => {
+                if (!(x1 > x0) || !(y1 > y0)) return true;
+                const vx0 = cr.left - sx, vy0 = cr.top - sy;
+                for (let i = 0; i < others.length; i++) {
+                    const rs = rectsOf(others[i]);
+                    for (let j = 0; j < rs.length; j++) {
+                        const q = rs[j];
+                        if (q.right - vx0 > x0 + 0.5 && q.left - vx0 < x1 - 0.5 &&
+                            q.bottom - vy0 > y0 + 0.5 && q.top - vy0 < y1 - 0.5) return false;
+                    }
+                }
+                return true;
+            };
+            const blocks = [];
+            lines.forEach((L) => {
+                const cur = blocks[blocks.length - 1];
+                if (cur) {
+                    const l = Math.min(cur.l, L.l), r = Math.max(cur.r, L.r);
+                    const t = Math.min(cur.t, L.t), b = Math.max(cur.b, L.b);
+                    let ok = true;
+                    const all = cur.lines.concat([L]);
+                    for (let i = 0; ok && i < all.length; i++) {
+                        const X = all[i];
+                        if (l < X.l - 0.5 && !regionClear(l, X.t, X.l, X.b)) ok = false;
+                        if (r > X.r + 0.5 && !regionClear(X.r, X.t, r, X.b)) ok = false;
+                    }
+                    if (ok && L.t > cur.b + 0.5) ok = regionClear(l, cur.b, r, L.t);
+                    if (ok) { cur.l = l; cur.r = r; cur.t = t; cur.b = b; cur.last = L.idx; cur.lines.push(L); return; }
+                }
+                blocks.push({ l: L.l, r: L.r, t: L.t, b: L.b, first: L.idx, last: L.idx, lines: [L] });
+            });
+            const rects = blocks.map((B) => ({
+                l: Math.round(B.l - pad), t: Math.round(B.t - pad),
+                r: Math.round(B.r + pad), b: Math.round(B.b + pad)
+            }));
+            // Consecutive blocks — two stretches of the same highlight that
+            // the merge above would not join into one rectangle (a line that
+            // runs on past the highlight, say): where they overlap
+            // horizontally they are one continuous range, so the leading
+            // between them is bridged over the shared width. The union is
+            // then a single stepped outline that follows the text — the top
+            // line's own width, the next line's own width — rather than two
+            // boxes or a rectangle that would take in words the highlight
+            // does not cover.
+            for (let i = 0; i + 1 < blocks.length; i++) {
+                const A = blocks[i], B = blocks[i + 1];
+                const cl = Math.max(A.l, B.l), cr = Math.min(A.r, B.r);
+                const ct = A.b, cb = B.t;
+                if (B.first - A.last === 1 && cr - cl > 0.5 && cb - ct > 0.5 && regionClear(cl, ct, cr, cb)) {
+                    rects.push({ l: Math.round(cl), t: Math.round(ct), r: Math.round(cr), b: Math.round(cb) });
+                }
+            }
+            // Union of the rects on a cell grid: every edge x and y is a
+            // grid line, a cell is on when its centre lies in any rect.
+            const xsSet = new Set(), ysSet = new Set();
+            rects.forEach(r => { xsSet.add(r.l); xsSet.add(r.r); ysSet.add(r.t); ysSet.add(r.b); });
+            const xs = Array.from(xsSet).sort((a, b) => a - b);
+            const ys = Array.from(ysSet).sort((a, b) => a - b);
+            const nx = xs.length - 1, ny = ys.length - 1;
+            if (nx < 1 || ny < 1) return;
+            const occ = [];
+            for (let j = 0; j < ny; j++) {
+                const row = [];
+                const cy = (ys[j] + ys[j + 1]) / 2;
+                for (let i = 0; i < nx; i++) {
+                    const cx = (xs[i] + xs[i + 1]) / 2;
+                    row.push(rects.some(r => cx >= r.l && cx <= r.r && cy >= r.t && cy <= r.b));
+                }
+                occ.push(row);
+            }
+            const on = (i, j) => (i >= 0 && i < nx && j >= 0 && j < ny) ? occ[j][i] : false;
+            // The boundary is traced as closed loops, walking each side of an
+            // on-cell whose neighbour is off, then the corners are rounded off
+            // slightly: a highlight is soft, and a hard 90° corner of a stroked
+            // frame reads as a box rather than a mark around text. Each corner
+            // is cut back by `curve` and joined with a quadratic through the
+            // corner point, so straight runs stay straight and only the
+            // junctions bend.
+            const pts = new Map(); // "x,y" -> outgoing boundary edges
+            const addEdge = (x0, y0, x1, y1) => {
+                const k = x0 + "," + y0;
+                if (!pts.has(k)) pts.set(k, []);
+                pts.get(k).push([x1, y1]);
+            };
+            for (let j = 0; j < ny; j++) {
+                for (let i = 0; i < nx; i++) {
+                    if (!occ[j][i]) continue;
+                    const x0 = xs[i], x1 = xs[i + 1], y0 = ys[j], y1 = ys[j + 1];
+                    if (!on(i, j - 1)) addEdge(x0, y0, x1, y0);
+                    if (!on(i + 1, j)) addEdge(x1, y0, x1, y1);
+                    if (!on(i, j + 1)) addEdge(x1, y1, x0, y1);
+                    if (!on(i - 1, j)) addEdge(x0, y1, x0, y0);
+                }
+            }
+            if (!pts.size) return;
+            const loops = [];
+            const dirOf = (x0, y0, x1, y1) => {
+                const dx = Math.sign(x1 - x0), dy = Math.sign(y1 - y0);
+                return [dx, dy];
+            };
+            let used = 0;
+            let total = 0;
+            pts.forEach((v) => { total += v.length; });
+            while (used < total) {
+                // Start at any edge not yet walked.
+                let sk = null, sx = 0, sy = 0;
+                for (const [k, v] of pts) { if (v.length) { sk = k; const p = k.split(","); sx = +p[0]; sy = +p[1]; break; } }
+                if (sk === null) break;
+                const loop = [[sx, sy]];
+                let cx = sx, cy = sy, dx = 0, dy = 0;
+                for (let guard = 0; guard < total + 4; guard++) {
+                    const list = pts.get(cx + "," + cy);
+                    if (!list || !list.length) break;
+                    // Prefer the straightest continuation; at a point where two
+                    // corners of the shape touch, turn consistently so the walk
+                    // keeps to its own loop.
+                    let best = 0;
+                    if (list.length > 1 && (dx || dy)) {
+                        let bestScore = -2;
+                        for (let n = 0; n < list.length; n++) {
+                            const [nx2, ny2] = dirOf(cx, cy, list[n][0], list[n][1]);
+                            // cross of incoming and outgoing: keep turning the
+                            // same way (clockwise) at a touch point.
+                            const cross = dx * ny2 - dy * nx2;
+                            const dot = dx * nx2 + dy * ny2;
+                            const score = dot > 0 ? 3 : (cross > 0 ? 2 : 1);
+                            if (score > bestScore) { bestScore = score; best = n; }
+                        }
+                    }
+                    const [nx2, ny2] = list.splice(best, 1)[0];
+                    used++;
+                    [dx, dy] = dirOf(cx, cy, nx2, ny2);
+                    cx = nx2; cy = ny2;
+                    if (cx === sx && cy === sy) break;
+                    loop.push([cx, cy]);
+                }
+                // Drop the closing repeat and any collinear points.
+                const clean = [];
+                for (let n = 0; n < loop.length; n++) {
+                    const a = loop[(n - 1 + loop.length) % loop.length];
+                    const b = loop[n];
+                    const c = loop[(n + 1) % loop.length];
+                    const collinear = (a[1] === b[1] && b[1] === c[1]) || (a[0] === b[0] && b[0] === c[0]);
+                    if (!collinear) clean.push(b);
+                }
+                if (clean.length >= 3) loops.push(clean);
+            }
+            if (!loops.length) return;
+            const curve = 3.5;
+            let d = "";
+            loops.forEach((loop) => {
+                const n = loop.length;
+                // A step between two lines of the highlight (the boundary
+                // dropping from one band to the next) is not a corner of the
+                // shape — it is the outline being carried on to the line
+                // below. It is told from a corner by its neighbours: the
+                // edges either side of it are parallel and run the same way
+                // (up, further up), whereas a corner's turn back on
+                // themselves. These are bent over their whole length, so the
+                // frame reads as one continuous box that swells down the
+                // page rather than two boxes joined by a short straight.
+                const isStep = [];
+                const stepMax = H > 0 ? H * 2 : 0;
+                for (let i = 0; i < n; i++) {
+                    const a = loop[(i - 1 + n) % n], b = loop[i];
+                    const c = loop[(i + 1) % n], e = loop[(i + 2) % n];
+                    const ux = b[0] - a[0], uy = b[1] - a[1];
+                    const vx = e[0] - c[0], vy = e[1] - c[1];
+                    isStep.push(Math.abs(c[0] - b[0]) + Math.abs(c[1] - b[1]) <= stepMax &&
+                        Math.abs(ux * vy - uy * vx) < 0.01 && ux * vx + uy * vy > 0);
+                }
+                const enter = [], leave = [];
+                for (let i = 0; i < n; i++) {
+                    const p = loop[i], a = loop[(i - 1 + n) % n], b = loop[(i + 1) % n];
+                    const la = Math.hypot(a[0] - p[0], a[1] - p[1]) || 1;
+                    const lb = Math.hypot(b[0] - p[0], b[1] - p[1]) || 1;
+                    const lim = (isStep[(i - 1 + n) % n] || isStep[i]) ? Infinity : curve;
+                    const t = Math.min(lim, la / 2, lb / 2);
+                    enter.push([p[0] + (a[0] - p[0]) / la * t, p[1] + (a[1] - p[1]) / la * t]);
+                    leave.push([p[0] + (b[0] - p[0]) / lb * t, p[1] + (b[1] - p[1]) / lb * t]);
+                }
+                const r = (v) => Math.round(v * 100) / 100;
+                d += "M" + r(enter[0][0]) + " " + r(enter[0][1]);
+                for (let i = 0; i < n; i++) {
+                    const p = loop[i];
+                    // Bend through the corner itself: from where the edge
+                    // reached the corner's cut-back point, round the corner
+                    // (control point at the corner), out to where the next
+                    // edge leaves it — then run straight on to the next bend.
+                    d += "Q" + r(p[0]) + " " + r(p[1]) + " " + r(leave[i][0]) + " " + r(leave[i][1]);
+                    const j = (i + 1) % n;
+                    d += "L" + r(enter[j][0]) + " " + r(enter[j][1]);
+                }
+                d += "Z";
+            });
+            if (!d) return;
+            // The svg's own box covers everything the path draws, so nothing
+            // clips the frame: STEP's stylesheet hides the overflow of every
+            // <svg> (bootstrap's svg:not(:root) rule beats a class selector),
+            // and a 100%-height box would end at the pane's height and cut
+            // the outline off there.
+            let maxX = 0, maxY = 0;
+            rects.forEach((r) => { if (r.r > maxX) maxX = r.r; if (r.b > maxY) maxY = r.b; });
+            const svg = document.createElementNS(NS, "svg");
+            svg.setAttribute("class", "step-hl-outline");
+            svg.setAttribute("aria-hidden", "true");
+            const sw = Math.ceil(maxX) + 8, sh = Math.ceil(maxY) + 8;
+            svg.setAttribute("width", String(sw));
+            svg.setAttribute("height", String(sh));
+            svg.style.width = sw + "px";
+            svg.style.height = sh + "px";
+            svg.style.overflow = "visible";
+            const path = document.createElementNS(NS, "path");
+            path.setAttribute("d", d);
+            path.setAttribute("fill", "none");
+            const colour = this._outlineColour(col);
+            path.setAttribute("stroke", colour || "rgba(23,117,143,0.85)");
+            path.setAttribute("stroke-width", "2");
+            path.setAttribute("stroke-linejoin", "round");
+            path.setAttribute("stroke-linecap", "round");
+            svg.appendChild(path);
+            cont.appendChild(svg);
+        });
     }
 
     // Bars of one note or segment move together. A note with several anchored
@@ -14445,7 +14871,7 @@ class LinkPopout {
     // Build the box empty and hidden, position it, then reveal it once it has
     // something to show. No loading placeholder: an empty dark box that says
     // "Loading…" is exactly what this used to get wrong.
-    _build(evt) {
+    _build(evt, url) {
         // Built in the document that raised the event, so it renders in the
         // same window as the link — a box appended to the main document is
         // invisible inside a popout.
@@ -14497,10 +14923,19 @@ class LinkPopout {
         const anchorEl = (evt.target && evt.target.closest)
             ? (evt.target.closest("a[href], .cm-underline") || evt.target)
             : null;
+        // Measured from the reference's own words, not from whatever element
+        // the pointer happens to be over — see _anchorRightFor. With nothing
+        // to measure, the pointer is on the reference, so use where it is —
+        // never the whole line's right edge, which is what put the box at the
+        // far side of the page.
+        const measured = this._anchorRightFor(evt.target, url);
         const aRect = anchorEl && anchorEl.getBoundingClientRect
             ? anchorEl.getBoundingClientRect()
             : null;
-        const anchorRight = (aRect && aRect.width > 0) ? aRect.right : evt.clientX;
+        const lineTarget = !!(evt.target && evt.target.closest && evt.target.closest(".cm-line"));
+        const anchorRight = (typeof measured === "number")
+            ? measured
+            : ((!lineTarget && aRect && aRect.width > 0) ? aRect.right : evt.clientX);
 
         pop._stepAnchorRight = anchorRight;
         // The link element this box was opened for: a highlight written from
@@ -14515,6 +14950,119 @@ class LinkPopout {
 
         this.active = pop;
         return pop;
+    }
+
+    // The right edge of the reference under the pointer, in window pixels,
+    // or null when it cannot be measured.
+    //
+    // The element under the pointer is not always the link. With the cursor
+    // on a line, Live Preview shows the link as its markdown source —
+    // [Genesis 1:1*](https://…/#h…) — plain text on the line, and the element
+    // under the pointer is the whole .cm-line, whose right edge is the far
+    // side of the pane. Anchoring the box to that put it at the right edge of
+    // the page, well away from the link the reader was pointing at. So
+    // measure what actually stands for the reference: the link element if the
+    // line draws one, else the label words inside the markdown source of the
+    // link on this line.
+    _anchorRightFor(targetEl, url) {
+        if (targetEl && !targetEl.closest && targetEl.parentElement) targetEl = targetEl.parentElement;
+        if (!targetEl || !targetEl.closest) return null;
+        const rightOf = (el) => {
+            try {
+                const r = el.getBoundingClientRect();
+                return (r && r.width > 0) ? r.right : null;
+            } catch (e) { return null; }
+        };
+        // Does this element carry the URL the box is for?
+        const sameUrl = (el) => {
+            let v = "";
+            try {
+                v = (el.getAttribute && (el.getAttribute("href") || el.getAttribute("data-href"))) || "";
+            } catch (e) { v = ""; }
+            if (!v || !url) return false;
+            return v === url || v.indexOf(url) === 0 || url.indexOf(v) === 0;
+        };
+        const linkEl = targetEl.closest("a[href], a[data-href], [data-href], .cm-underline");
+        if (linkEl) {
+            const right = rightOf(linkEl);
+            if (right != null) return right;
+        }
+        const line = targetEl.closest(".cm-line");
+        if (line) {
+            // A link drawn in this line for the same URL — the pointer may be
+            // on the line's plain text rather than on the link itself.
+            let linkInLine = null;
+            try {
+                line.querySelectorAll("a[href], a[data-href], [data-href], .cm-underline").forEach((el) => {
+                    if (!linkInLine && sameUrl(el)) linkInLine = el;
+                });
+            } catch (e) { /* none */ }
+            if (linkInLine) {
+                const right = rightOf(linkInLine);
+                if (right != null) return right;
+            }
+            // The markdown source of the link on this line: its label is the
+            // reference's own words, so the box hangs off the end of those.
+            if (url) {
+                const right = this._sourceLabelRight(line, url);
+                if (right != null) return right;
+            }
+        }
+        return null;
+    }
+
+    // The right edge of the `[label]` of the markdown link on `lineEl` that
+    // carries `url`, measured as a text range over the line's text nodes.
+    _sourceLabelRight(lineEl, url) {
+        if (!lineEl) return null;
+        const text = lineEl.textContent || "";
+        if (!text) return null;
+        const re = /\[([^\]]*)\]\(\s*(https?:\/\/[^\s)]+)\s*\)/g;
+        let m;
+        let start = -1;
+        let end = -1;
+        while ((m = re.exec(text)) !== null) {
+            const u = m[2];
+            if (!(u === url || u.indexOf(url) === 0 || url.indexOf(u) === 0)) continue;
+            if (m[1]) {
+                start = m.index + 1;
+                end = start + m[1].length;
+            } else {
+                start = m.index;
+                end = m.index + m[0].length;
+            }
+            break;
+        }
+        if (start < 0) {
+            // No markdown link matched: fall back to the URL text itself.
+            const at = text.indexOf(url);
+            if (at < 0) return null;
+            start = at;
+            end = at + url.length;
+        }
+        try {
+            const doc = lineEl.ownerDocument || document;
+            const walker = doc.createTreeWalker(lineEl, NodeFilter.SHOW_TEXT, null);
+            const range = doc.createRange();
+            let node;
+            let pos = 0;
+            let got = false;
+            while ((node = walker.nextNode())) {
+                const len = (node.nodeValue || "").length;
+                if (!got && start < pos + len) {
+                    range.setStart(node, start - pos);
+                    got = true;
+                }
+                if (got && end <= pos + len) {
+                    range.setEnd(node, end - pos);
+                    break;
+                }
+                pos += len;
+            }
+            if (!got) return null;
+            const rect = range.getBoundingClientRect();
+            return (rect && rect.width > 0) ? rect.right : null;
+        } catch (e) { return null; }
     }
 
     // Flush to the link's right edge, then pull back only as far as the
@@ -14569,7 +15117,7 @@ class LinkPopout {
     }
 
     async _open(url, evt) {
-        const pop = this._build(evt);
+        const pop = this._build(evt, url);
         const targetEl = evt.target;
 
         const cancelHide = () => {
@@ -14922,7 +15470,6 @@ class LinkPopout {
             });
         }
 
-        let timer = null;
         const applySelection = async () => {
             if (this.active !== pop || this._applyingHighlight) return;
             const ranges = highlightSelectionRanges(pop);
@@ -14940,13 +15487,9 @@ class LinkPopout {
 
         const onSel = () => {
             if (this.active !== pop) return;
-            if (timer) { clearTimeout(timer); timer = null; }
-            // The words chosen are recorded once the selection settles (the
-            // timer is reset while a drag is still going and the mouseup
-            // below takes it straight away).
-            if (highlightSelectionRanges(pop)) {
-                timer = setTimeout(() => { timer = null; applySelection(); }, 350);
-            }
+            // The words chosen are recorded when the mouse is released (see
+            // the mouseup listener below), not while a drag pauses or a
+            // selection merely rests: a pause is not a choice.
             // The selection that kept the box alive is gone (a click elsewhere
             // collapses it): nothing holds the box open any more, so let the
             // ordinary leave-and-hide rule run.
@@ -14958,11 +15501,10 @@ class LinkPopout {
         if (this._selCleanup) { try { this._selCleanup(); } catch (e) {} }
         this._selCleanup = () => {
             try { doc.removeEventListener("selectionchange", onSel); } catch (e) {}
-            if (timer) { clearTimeout(timer); timer = null; }
         };
 
-        // Releasing the mouse in the box ends the selection: record it now
-        // rather than after the debounce.
+        // Releasing the mouse is the one moment the words chosen are taken: a
+        // drag that pauses mid-selection records nothing until it is let go.
         if (!pop._stepUpWired) {
             pop._stepUpWired = true;
             pop.addEventListener("mouseup", () => setTimeout(() => {
